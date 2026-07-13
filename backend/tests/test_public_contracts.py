@@ -95,6 +95,8 @@ def test_openapi_keeps_public_routes_and_methods(client: TestClient) -> None:
         "/api/projects/{project_id}": {"get", "delete"},
         "/api/projects/{project_id}/candidates/build": {"post"},
         "/api/projects/{project_id}/candidates": {"get"},
+        "/api/projects/{project_id}/plan": {"get"},
+        "/api/projects/{project_id}/plan/build": {"post"},
         "/api/projects/{project_id}/candidates/{candidate_id}/render": {"post"},
         "/api/projects/{project_id}/renders": {"get"},
         "/api/renders/{render_id}": {"get", "delete"},
@@ -157,6 +159,11 @@ def test_openapi_keeps_critical_response_models_and_status_codes(
             "200",
             "TransitionCandidate",
         ),
+        ("/api/projects/{project_id}/plan", "get"): ("200", "ProjectPlanState"),
+        ("/api/projects/{project_id}/plan/build", "post"): (
+            "200",
+            "ProjectPlanState",
+        ),
         ("/api/projects/{project_id}/candidates/{candidate_id}/render", "post"): (
             "200",
             "RenderArtifact",
@@ -193,6 +200,7 @@ def test_request_models_all_forbid_extras() -> None:
         AddRenderLabelRequest,
         AnalyzeRequest,
         BuildCandidateGraphRequest,
+        BuildLocalPlanRequest,
         CreateProjectRequest,
         EnqueueRequest,
         IngestRequest,
@@ -206,6 +214,7 @@ def test_request_models_all_forbid_extras() -> None:
         AddRenderLabelRequest,
         AnalyzeRequest,
         BuildCandidateGraphRequest,
+        BuildLocalPlanRequest,
         CreateProjectRequest,
         EnqueueRequest,
         IngestRequest,
@@ -374,7 +383,7 @@ def test_ingest_profile_project_candidate_contract_flow(
     assert graph["requested_tracks"] == 2
     assert graph["usable_tracks"] == 2
     assert graph["skipped_tracks"] == {}
-    assert any("mechanical only" in warning for warning in graph["warnings"])
+    assert any("listening labels remain truth" in warning for warning in graph["warnings"])
     assert any("unverified" in warning for warning in graph["warnings"])
     assert len(graph["candidates"]) == 2
 
@@ -387,7 +396,8 @@ def test_ingest_profile_project_candidate_contract_flow(
         assert candidate["from_cue_bar"] >= 0
         assert candidate["to_cue_bar"] >= 0
         assert "phrase_swap" in candidate["allowed_techniques"]
-        assert "long_crossfade" in candidate["allowed_techniques"]
+        assert "echo_out" in candidate["allowed_techniques"]
+        assert "long_crossfade" not in candidate["allowed_techniques"]
         scores = candidate["scores"]
         assert 0.0 <= scores["score"] <= 1.0
         assert scores["from_source"] == "librosa@0.1.0"

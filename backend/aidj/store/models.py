@@ -279,7 +279,7 @@ class KeyAnalysis(_ModelBase):
 # Bumped when the builder logic, completeness scoring, source-selection rules,
 # or this JSON shape changes. A persisted profile is stale if its
 # ``profile_version`` is less than this constant.
-CURRENT_PROFILE_VERSION = 1
+CURRENT_PROFILE_VERSION = 3
 
 
 class Readiness(StrEnum):
@@ -302,7 +302,7 @@ class FieldProvenance(_ModelBase):
     ``source`` is ``"<analyzer-name>@<analyzer-version>"`` for plugin-sourced
     blocks (matches the strings PluginInfo exposes), or
     ``"<backend-module>@<version>"`` for backend-derived blocks (e.g.
-    ``"aidj.energy@0.1.0"``).
+    ``"aidj.energy@0.2.0"``).
 
     ``analysis_run_id`` links back to the row that produced the data so the
     staleness check can ask "is that analysis_run still the most recent?";
@@ -380,18 +380,18 @@ class SectionsBlock(_ModelBase):
 
 
 class EnergyBlock(_ModelBase):
-    """Time-aligned energy curve + derived markers. Filled by the backend
-    energy utility in step 4; profiles built before then have ``energy=None``.
+    """Time-aligned energy curve plus a cross-track perceptual estimate.
 
-    ``values`` is a smoothed, normalised-to-[0,1] curve sampled at
-    ``sample_rate_hz``. The shape is intentionally simple — the planner only
-    needs to know energy *over time*, not raw waveform peaks (those live in
-    the peaks cache).
+    ``values`` is relative within one track and is used for cue-level shape.
+    ``track_energy`` is separately calibrated from loudness-compensated density,
+    compression, bass density, and motion so a planner can compare tracks.
     """
 
     sample_rate_hz: float = Field(gt=0.0)
     values: list[float]
     integrated_lufs: float | None = None
+    track_energy: float | None = Field(default=None, ge=0.0, le=1.0)
+    energy_features: dict[str, float] = Field(default_factory=dict)
     section_energy: dict[str, float] = Field(default_factory=dict)
     drop_times_sec: list[float] = Field(default_factory=list)
     build_times_sec: list[float] = Field(default_factory=list)
@@ -402,6 +402,8 @@ class EnergyBlock(_ModelBase):
         bad = [v for v in self.values if v < 0.0 or v > 1.0]
         if bad:
             raise ValueError("energy values must be normalised to [0, 1]")
+        if any(value < 0.0 or value > 1.0 for value in self.energy_features.values()):
+            raise ValueError("energy features must be normalised to [0, 1]")
         return self
 
 
@@ -491,6 +493,8 @@ class TrackProfile(_ModelBase):
 # Transition Candidate Graph (Phase 3)
 # ---------------------------------------------------------------------------
 
+CURRENT_GRAPH_VERSION = 2
+
 
 class CandidateVerification(StrEnum):
     """Whether the analyzer evidence under an edge has human listening labels."""
@@ -504,9 +508,8 @@ class CandidateVerification(StrEnum):
 class TransitionTechnique(StrEnum):
     """Renderer technique names a candidate can legally advertise.
 
-    The renderer is not built yet; these are contract names only. Candidates may
-    list several compatible techniques so a future planner can choose among
-    deterministic render paths without inventing cue points.
+    Candidates may list several compatible techniques so the planner can choose
+    among deterministic render paths without inventing cue points.
     """
 
     PHRASE_SWAP = "phrase_swap"
@@ -515,12 +518,41 @@ class TransitionTechnique(StrEnum):
     ECHO_OUT = "echo_out"
 
 
+class ScoreDimensions(_ModelBase):
+    """Independent evidence used to assess one rendering technique."""
+
+    timing: float | None = Field(default=None, ge=0.0, le=1.0)
+    window: float | None = Field(default=None, ge=0.0, le=1.0)
+    tempo: float | None = Field(default=None, ge=0.0, le=1.0)
+    phrase: float | None = Field(default=None, ge=0.0, le=1.0)
+    structure: float | None = Field(default=None, ge=0.0, le=1.0)
+    harmonic: float | None = Field(default=None, ge=0.0, le=1.0)
+    energy: float | None = Field(default=None, ge=0.0, le=1.0)
+    vocal_safety: float | None = Field(default=None, ge=0.0, le=1.0)
+    feedback: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class TechniqueAssessment(_ModelBase):
+    technique: TransitionTechnique
+    feasible: bool
+    score: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    tempo_match_ratio: float = Field(gt=0.0)
+    dimensions: ScoreDimensions
+    reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
 class TransitionScores(_ModelBase):
     """Stored scoring/explanation payload for one candidate edge."""
 
+    graph_version: int = 1
     score: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(default=0.0, ge=0.0, le=1.0)
     tempo_delta_pct: float = Field(ge=0.0)
     tempo_match_ratio: float | None = Field(default=None, gt=0.0)
+    effective_to_bpm: float | None = Field(default=None, gt=0.0)
+    tempo_octave_factor: Literal[0.5, 1.0, 2.0] = 1.0
     from_bpm: float = Field(gt=0.0)
     to_bpm: float = Field(gt=0.0)
     from_cue_sec: float = Field(ge=0.0)
@@ -530,6 +562,10 @@ class TransitionScores(_ModelBase):
     verification: CandidateVerification = CandidateVerification.UNVERIFIED
     from_source: str
     to_source: str
+    score_components: dict[str, float] = Field(default_factory=dict)
+    preferred_technique: TransitionTechnique | None = None
+    native_tempo_fallback: bool = False
+    assessments: list[TechniqueAssessment] = Field(default_factory=list)
     reasons: list[str] = Field(default_factory=list)
 
 
@@ -583,6 +619,117 @@ class CandidateGraphBuildResult(_ModelBase):
     skipped_tracks: dict[str, str] = Field(default_factory=dict)
     candidates: list[TransitionCandidate]
     warnings: list[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Local Set Planner
+# ---------------------------------------------------------------------------
+
+
+class EnergyArc(StrEnum):
+    """High-level deterministic energy shapes supported by the local planner."""
+
+    JOURNEY = "journey"
+    RISE = "rise"
+    STEADY = "steady"
+
+
+class PlannerAlgorithm(StrEnum):
+    EXACT_DP = "exact_dp"
+    BEAM_SEARCH = "beam_search"
+
+
+class PlanStatus(StrEnum):
+    MISSING = "missing"
+    VALID = "valid"
+    STALE = "stale"
+    LEGACY = "legacy"
+    INVALID = "invalid"
+
+
+CURRENT_PLAN_VERSION = 1
+CURRENT_PLANNER_NAME = "local_heuristic"
+CURRENT_PLANNER_VERSION = "0.1.0"
+
+
+class PlannedTrack(_ModelBase):
+    position: int = Field(ge=0)
+    track_hash: str
+    display_name: str
+    bpm: float = Field(gt=0.0)
+    camelot: str | None = None
+    energy: float | None = Field(default=None, ge=0.0, le=1.0)
+    arc_target: float = Field(ge=0.0, le=1.0)
+    reasons: list[str] = Field(default_factory=list)
+
+
+class PlannedTransition(_ModelBase):
+    position: int = Field(ge=0)
+    candidate_id: int
+    from_track: str
+    to_track: str
+    technique: TransitionTechnique
+    score: float = Field(ge=0.0, le=1.0)
+    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
+    from_cue_bar: int = Field(ge=0)
+    to_cue_bar: int = Field(ge=0)
+    from_cue_sec: float = Field(ge=0.0)
+    to_cue_sec: float = Field(ge=0.0)
+    tempo_match_ratio: float = Field(gt=0.0)
+    uses_native_tempo: bool = False
+    reasons: list[str] = Field(default_factory=list)
+
+
+class LocalSetPlan(_ModelBase):
+    """A complete, explainable track order produced without an LLM."""
+
+    plan_version: Literal[1] = CURRENT_PLAN_VERSION
+    planner_name: Literal["local_heuristic"] = CURRENT_PLANNER_NAME
+    planner_version: Literal["0.1.0"] = CURRENT_PLANNER_VERSION
+    project_id: int
+    created_at: str
+    graph_fingerprint: str
+    algorithm: PlannerAlgorithm
+    energy_arc: EnergyArc
+    min_play_bars: int = Field(default=16, ge=0)
+    objective_score: float = Field(ge=0.0, le=1.0)
+    complete: bool
+    requested_track_hashes: list[str]
+    ordered_track_hashes: list[str]
+    unplanned_track_hashes: list[str] = Field(default_factory=list)
+    tracks: list[PlannedTrack]
+    transitions: list[PlannedTransition]
+    warnings: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _route_is_consistent(self) -> Self:
+        if self.ordered_track_hashes != [track.track_hash for track in self.tracks]:
+            raise ValueError("ordered_track_hashes must match planned tracks")
+        if len(set(self.ordered_track_hashes)) != len(self.ordered_track_hashes):
+            raise ValueError("a local set plan cannot repeat tracks")
+        requested = set(self.requested_track_hashes)
+        planned = set(self.ordered_track_hashes)
+        unplanned = set(self.unplanned_track_hashes)
+        if planned & unplanned or planned | unplanned != requested:
+            raise ValueError("planned and unplanned tracks must partition the request")
+        if self.complete != (not self.unplanned_track_hashes):
+            raise ValueError("complete must match whether unplanned tracks remain")
+        if len(self.transitions) != max(0, len(self.tracks) - 1):
+            raise ValueError("a local set plan needs exactly one transition between tracks")
+        for index, transition in enumerate(self.transitions):
+            if (
+                transition.from_track != self.ordered_track_hashes[index]
+                or transition.to_track != self.ordered_track_hashes[index + 1]
+            ):
+                raise ValueError("planned transition endpoints do not match the route")
+        return self
+
+
+class ProjectPlanState(_ModelBase):
+    project_id: int
+    status: PlanStatus
+    plan: LocalSetPlan | None = None
+    issues: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -646,13 +793,14 @@ class RenderLoudnessSummary(_ModelBase):
 
 
 class RenderRequestConfig(_ModelBase):
+    renderer_version: str = "1"
     source_anchor_policy: SourceAnchorPolicy = SourceAnchorPolicy.KEEP_OUTGOING_TEMPO
     from_cue_sec: float = Field(ge=0.0)
     to_cue_sec: float = Field(ge=0.0)
     from_bpm: float = Field(gt=0.0)
     to_bpm: float = Field(gt=0.0)
     tempo_match_ratio: float = Field(gt=0.0)
-    tempo_match_ratio_source: Literal["candidate", "renderer_recomputed"]
+    tempo_match_ratio_source: Literal["candidate", "renderer_recomputed", "technique_native_tempo"]
     transition_length_sec: float = Field(gt=0.0)
     source_lead_in_sec: float = Field(ge=0.0)
     target_tail_sec: float = Field(ge=0.0)

@@ -152,6 +152,8 @@ export type EnergyBlock = {
   sample_rate_hz: number;
   values: number[];
   integrated_lufs: number | null;
+  track_energy: number | null;
+  energy_features: Record<string, number>;
   section_energy: Record<string, number>;
   drop_times_sec: number[];
   build_times_sec: number[];
@@ -230,9 +232,13 @@ export type TransitionTechnique =
   | "echo_out";
 
 export type TransitionScores = {
+  graph_version?: number;
   score: number;
+  confidence?: number;
   tempo_delta_pct: number;
   tempo_match_ratio: number | null;
+  effective_to_bpm?: number | null;
+  tempo_octave_factor?: 0.5 | 1 | 2;
   from_bpm: number;
   to_bpm: number;
   from_cue_sec: number;
@@ -242,7 +248,34 @@ export type TransitionScores = {
   verification: CandidateVerification;
   from_source: string;
   to_source: string;
+  score_components?: Record<string, number>;
+  preferred_technique?: TransitionTechnique | null;
+  native_tempo_fallback?: boolean;
+  assessments?: TechniqueAssessment[];
   reasons: string[];
+};
+
+export type ScoreDimensions = {
+  timing: number | null;
+  window: number | null;
+  tempo: number | null;
+  phrase: number | null;
+  structure: number | null;
+  harmonic: number | null;
+  energy: number | null;
+  vocal_safety: number | null;
+  feedback: number | null;
+};
+
+export type TechniqueAssessment = {
+  technique: TransitionTechnique;
+  feasible: boolean;
+  score: number;
+  confidence: number;
+  tempo_match_ratio: number;
+  dimensions: ScoreDimensions;
+  reasons: string[];
+  warnings: string[];
 };
 
 export type TransitionCandidate = {
@@ -264,6 +297,73 @@ export type CandidateGraphBuildResult = {
   skipped_tracks: Record<string, string>;
   candidates: TransitionCandidate[];
   warnings: string[];
+};
+
+export type EnergyArc = "journey" | "rise" | "steady";
+export type PlannerAlgorithm = "exact_dp" | "beam_search";
+export type PlanStatus = "missing" | "valid" | "stale" | "legacy" | "invalid";
+
+export type PlannedTrack = {
+  position: number;
+  track_hash: string;
+  display_name: string;
+  bpm: number;
+  camelot: string | null;
+  energy: number | null;
+  arc_target: number;
+  reasons: string[];
+};
+
+export type PlannedTransition = {
+  position: number;
+  candidate_id: number;
+  from_track: string;
+  to_track: string;
+  technique: TransitionTechnique;
+  score: number;
+  confidence?: number | null;
+  from_cue_bar: number;
+  to_cue_bar: number;
+  from_cue_sec: number;
+  to_cue_sec: number;
+  tempo_match_ratio: number;
+  uses_native_tempo: boolean;
+  reasons: string[];
+};
+
+export type LocalSetPlan = {
+  plan_version: 1;
+  planner_name: "local_heuristic";
+  planner_version: "0.1.0";
+  project_id: number;
+  created_at: string;
+  graph_fingerprint: string;
+  algorithm: PlannerAlgorithm;
+  energy_arc: EnergyArc;
+  min_play_bars: number;
+  objective_score: number;
+  complete: boolean;
+  requested_track_hashes: string[];
+  ordered_track_hashes: string[];
+  unplanned_track_hashes: string[];
+  tracks: PlannedTrack[];
+  transitions: PlannedTransition[];
+  warnings: string[];
+};
+
+export type ProjectPlanState = {
+  project_id: number;
+  status: PlanStatus;
+  plan: LocalSetPlan | null;
+  issues: string[];
+};
+
+export type BuildLocalPlanRequest = {
+  track_hashes: string[];
+  energy_arc?: EnergyArc;
+  require_all?: boolean;
+  min_play_bars?: number;
+  beam_width?: number;
 };
 
 // ---------------------------------------------------------------------------
@@ -313,6 +413,7 @@ export type RenderLoudnessSummary = {
 };
 
 export type RenderRequestConfig = {
+  renderer_version?: string;
   source_anchor_policy:
     | "keep_outgoing_tempo"
     | "keep_incoming_tempo"
@@ -322,7 +423,10 @@ export type RenderRequestConfig = {
   from_bpm: number;
   to_bpm: number;
   tempo_match_ratio: number;
-  tempo_match_ratio_source: "candidate" | "renderer_recomputed";
+  tempo_match_ratio_source:
+    | "candidate"
+    | "renderer_recomputed"
+    | "technique_native_tempo";
   transition_length_sec: number;
   source_lead_in_sec: number;
   target_tail_sec: number;
@@ -541,7 +645,7 @@ export const api = {
   // -------------------------------------------------------------------------
 
   createProject: (
-    body: { name: string; intent?: string | null; plan?: Record<string, unknown> | null },
+    body: { name: string; intent?: string | null },
     opts?: RequestOptions,
   ) =>
     req<Project>(
@@ -571,6 +675,18 @@ export const api = {
     ),
   listCandidates: (projectId: number, opts?: RequestOptions) =>
     req<TransitionCandidate[]>(`/projects/${projectId}/candidates`, undefined, opts),
+  getProjectPlan: (projectId: number, opts?: RequestOptions) =>
+    req<ProjectPlanState>(`/projects/${projectId}/plan`, undefined, opts),
+  buildProjectPlan: (
+    projectId: number,
+    body: BuildLocalPlanRequest,
+    opts?: RequestOptions,
+  ) =>
+    req<ProjectPlanState>(
+      `/projects/${projectId}/plan/build`,
+      { method: "POST", body: JSON.stringify(body) },
+      opts,
+    ),
 
   // -------------------------------------------------------------------------
   // Transition renders

@@ -9,11 +9,13 @@ import {
   api,
   type AnalysisLabelKind,
   type CandidateGraphBuildResult,
+  type EnergyArc,
   type Health,
   type Job,
   type LabelRollup,
   type Plugin,
   type Project,
+  type ProjectPlanState,
   type RenderArtifact,
   type RenderLabel,
   type RenderLabelKind,
@@ -22,6 +24,7 @@ import {
   type TransitionCandidate,
 } from "../api";
 import { RenderPanel } from "../components/RenderPanel";
+import { SetPlannerSection } from "../components/SetPlannerSection";
 import { TransitionGraphSection } from "../components/TransitionGraphSection";
 import { Section, StatusPill } from "../components/ui";
 import { fmtBytes } from "../lib/format";
@@ -41,9 +44,15 @@ export function LibraryPage() {
     rollup,
     rollupErr,
     projects,
+    selectedProjectId,
+    projectDeleting,
+    projectErr,
     graphResult,
     graphErr,
     graphBuilding,
+    planState,
+    planErr,
+    planBuilding,
     renders,
     renderLabels,
     rendersErr,
@@ -60,9 +69,12 @@ export function LibraryPage() {
   // can clobber a fresher second one.
   const mountedRef = useRef(true);
   const refreshSeqRef = useRef(0);
+  const selectedProjectIdRef = useRef(selectedProjectId);
+  selectedProjectIdRef.current = selectedProjectId;
 
   async function refresh(signal?: AbortSignal) {
     const seq = ++refreshSeqRef.current;
+    const selectedProjectIdAtStart = selectedProjectIdRef.current;
     const opts = signal ? { signal } : undefined;
     const [
       healthResult,
@@ -85,6 +97,7 @@ export function LibraryPage() {
     if (
       !mountedRef.current ||
       seq !== refreshSeqRef.current ||
+      selectedProjectIdRef.current !== selectedProjectIdAtStart ||
       (signal?.aborted ?? false)
     ) {
       return;
@@ -128,18 +141,35 @@ export function LibraryPage() {
       console.error("getLabelRollup failed", rollupResult.reason);
     }
 
-    let latestProject: Project | null = null;
+    let projectForRefresh: Project | null = null;
     if (projectsResult.status === "fulfilled") {
       patch.projects = projectsResult.value;
-      latestProject = projectsResult.value[0] ?? null;
+      projectForRefresh = selectProject(
+        projectsResult.value,
+        selectedProjectIdAtStart,
+      );
+      patch.selectedProjectId = projectForRefresh?.id ?? null;
     } else {
       console.error("listProjects failed", projectsResult.reason);
-      latestProject = projects[0] ?? null;
+      projectForRefresh = selectProject(projects, selectedProjectIdAtStart);
     }
 
-    if (latestProject) {
+    const selectionChanged = projectForRefresh?.id !== selectedProjectIdAtStart;
+    if (selectionChanged) {
+      patch.graphResult = null;
+      patch.graphErr = null;
+      patch.planState = null;
+      patch.planErr = null;
+      patch.renders = [];
+      patch.renderLabels = {};
+      patch.rendersErr = null;
+      patch.renderActionErr = null;
+      patch.renderingCandidateIds = new Set();
+    }
+
+    if (projectForRefresh) {
       try {
-        const renderRows = await api.listRenders(latestProject.id, opts);
+        const renderRows = await api.listRenders(projectForRefresh.id, opts);
         const labels = await labelsForRenders(renderRows, opts);
         patch.renders = renderRows;
         patch.renderLabels = labels;
@@ -148,18 +178,29 @@ export function LibraryPage() {
         patch.rendersErr = errorMessage(e);
         console.error("listRenders failed", e);
       }
+      try {
+        patch.planState = await api.getProjectPlan(projectForRefresh.id, opts);
+        patch.planErr = null;
+      } catch (e) {
+        patch.planErr = errorMessage(e);
+        console.error("getProjectPlan failed", e);
+      }
     } else {
       patch.renders = [];
       patch.renderLabels = {};
       patch.rendersErr = null;
+      patch.planState = null;
+      patch.planErr = null;
     }
     if (
       !mountedRef.current ||
       seq !== refreshSeqRef.current ||
+      selectedProjectIdRef.current !== selectedProjectIdAtStart ||
       (signal?.aborted ?? false)
     ) {
       return;
     }
+    selectedProjectIdRef.current = projectForRefresh?.id ?? null;
     dispatchLibrary(patch);
   }
 
@@ -200,11 +241,77 @@ export function LibraryPage() {
     }
   }
 
+  function chooseProject(projectId: number) {
+    if (
+      projectDeleting ||
+      projectId === selectedProjectIdRef.current ||
+      !projects.some((project) => project.id === projectId)
+    ) {
+      return;
+    }
+    selectedProjectIdRef.current = projectId;
+    refreshSeqRef.current += 1;
+    dispatchLibrary({
+      selectedProjectId: projectId,
+      projectErr: null,
+      graphResult: null,
+      graphErr: null,
+      planState: null,
+      planErr: null,
+      renders: [],
+      renderLabels: {},
+      rendersErr: null,
+      renderActionErr: null,
+      renderingCandidateIds: new Set(),
+    });
+    void refresh();
+  }
+
+  async function deleteSelectedProject() {
+    if (!selectedProject || projectDeleting) return;
+    const projectId = selectedProject.id;
+    if (!window.confirm(`Delete project #${projectId} ${selectedProject.name}?`)) {
+      return;
+    }
+    dispatchLibrary({ projectDeleting: true, projectErr: null });
+    try {
+      await api.deleteProject(projectId);
+      const remainingProjects = projects.filter((project) => project.id !== projectId);
+      const fallbackProject = remainingProjects[0] ?? null;
+      selectedProjectIdRef.current = fallbackProject?.id ?? null;
+      refreshSeqRef.current += 1;
+      dispatchLibrary({
+        projects: remainingProjects,
+        selectedProjectId: fallbackProject?.id ?? null,
+        projectDeleting: false,
+        graphResult: null,
+        graphErr: null,
+        planState: null,
+        planErr: null,
+        renders: [],
+        renderLabels: {},
+        rendersErr: null,
+        renderActionErr: null,
+        renderingCandidateIds: new Set(),
+      });
+      if (fallbackProject) {
+        await refresh();
+      }
+    } catch (e) {
+      dispatchLibrary({
+        projectDeleting: false,
+        projectErr:
+          selectedProjectIdRef.current === projectId ? errorMessage(e) : null,
+      });
+    }
+  }
+
   async function buildGraph() {
+    const selectedProjectIdAtStart = selectedProjectIdRef.current;
     dispatchLibrary({ graphBuilding: true, graphErr: null });
     try {
       const project =
-        projects[0] ??
+        selectedProject ??
         (await api.createProject({
           name: `Truth test graph ${new Date().toLocaleString()}`,
           intent: "Phase 3 mechanical transition candidate graph",
@@ -213,35 +320,96 @@ export function LibraryPage() {
         force: true,
         max_candidates_per_pair: 3,
       });
+      if (selectedProjectIdRef.current !== selectedProjectIdAtStart) return;
       const renderRows = await api.listRenders(project.id);
+      const projectPlan = await api.getProjectPlan(project.id);
+      const labels = await labelsForRenders(renderRows);
+      if (selectedProjectIdRef.current !== selectedProjectIdAtStart) return;
+      selectedProjectIdRef.current = project.id;
       dispatchLibrary({
         graphResult: result,
+        selectedProjectId: project.id,
+        planState: projectPlan,
         renders: renderRows,
-        renderLabels: await labelsForRenders(renderRows),
-        projects: projects.some((p) => p.id === project.id)
-          ? projects
-          : [project, ...projects],
+        renderLabels: labels,
+        projects: upsertProject(projects, result.project),
       });
     } catch (e) {
-      dispatchLibrary({ graphErr: errorMessage(e) });
+      if (selectedProjectIdRef.current === selectedProjectIdAtStart) {
+        dispatchLibrary({ graphErr: errorMessage(e) });
+      }
     } finally {
       dispatchLibrary({ graphBuilding: false });
     }
   }
 
-  const latestProject = graphResult?.project ?? projects[0] ?? null;
+  const selectedProject =
+    projects.find((project) => project.id === selectedProjectId) ??
+    (graphResult?.project.id === selectedProjectId ? graphResult.project : null);
+  const selectedGraphResult =
+    graphResult?.project.id === selectedProjectId ? graphResult : null;
+  const selectedPlanState =
+    planState?.project_id === selectedProjectId ? planState : null;
+  const selectedRenders =
+    selectedProjectId === null
+      ? []
+      : renders.filter((render) => render.project_id === selectedProjectId);
+
+  async function buildLocalSet(trackHashes: string[], energyArc: EnergyArc) {
+    const selectedProjectIdAtStart = selectedProjectIdRef.current;
+    dispatchLibrary({ planBuilding: true, planErr: null, graphErr: null });
+    try {
+      const project =
+        selectedProject ??
+        (await api.createProject({
+          name: `Local listener set ${new Date().toLocaleString()}`,
+          intent: "Deterministic local set planner",
+        }));
+      const graph = await api.buildCandidateGraph(project.id, {
+        track_hashes: trackHashes,
+        force: true,
+        max_candidates_per_pair: 3,
+      });
+      if (selectedProjectIdRef.current !== selectedProjectIdAtStart) return;
+      const planned = await api.buildProjectPlan(project.id, {
+        track_hashes: trackHashes,
+        energy_arc: energyArc,
+        require_all: true,
+        min_play_bars: 16,
+      });
+      if (selectedProjectIdRef.current !== selectedProjectIdAtStart) return;
+      selectedProjectIdRef.current = project.id;
+      dispatchLibrary({
+        graphResult: graph,
+        selectedProjectId: project.id,
+        planState: planned,
+        projects: upsertProject(projects, graph.project),
+      });
+    } catch (e) {
+      if (selectedProjectIdRef.current === selectedProjectIdAtStart) {
+        dispatchLibrary({ planErr: errorMessage(e) });
+      }
+    } finally {
+      dispatchLibrary({ planBuilding: false });
+    }
+  }
 
   async function refreshRenders() {
-    if (!latestProject) return;
+    if (!selectedProject) return;
+    const projectId = selectedProject.id;
     try {
-      const renderRows = await api.listRenders(latestProject.id);
+      const renderRows = await api.listRenders(projectId);
+      const labels = await labelsForRenders(renderRows);
+      if (selectedProjectIdRef.current !== projectId) return;
       dispatchLibrary({
         renders: renderRows,
-        renderLabels: await labelsForRenders(renderRows),
+        renderLabels: labels,
         rendersErr: null,
       });
     } catch (e) {
-      dispatchLibrary({ rendersErr: errorMessage(e) });
+      if (selectedProjectIdRef.current === projectId) {
+        dispatchLibrary({ rendersErr: errorMessage(e) });
+      }
     }
   }
 
@@ -249,45 +417,63 @@ export function LibraryPage() {
     candidate: TransitionCandidate,
     technique: RenderTechnique,
   ) {
-    if (!latestProject || candidate.id === null) return;
+    if (
+      !selectedProject ||
+      candidate.id === null ||
+      candidate.project_id !== selectedProject.id
+    ) {
+      return;
+    }
+    const projectId = selectedProject.id;
     dispatchLibrary({
       renderActionErr: null,
       renderingCandidateIds: new Set([...renderingCandidateIds, candidate.id]),
     });
     try {
-      const artifact = await api.renderCandidate(latestProject.id, candidate.id, {
+      const artifact = await api.renderCandidate(projectId, candidate.id, {
         technique,
         force: false,
       });
       const labels = await api.listRenderLabels(artifact.id);
+      if (selectedProjectIdRef.current !== projectId) return;
       dispatchLibrary({
         renders: upsertRender(renders, artifact),
         renderLabels: { ...renderLabels, [artifact.id]: labels },
       });
     } catch (e) {
-      dispatchLibrary({ renderActionErr: errorMessage(e) });
+      if (selectedProjectIdRef.current === projectId) {
+        dispatchLibrary({ renderActionErr: errorMessage(e) });
+      }
     } finally {
-      const next = new Set(renderingCandidateIds);
-      next.delete(candidate.id);
-      dispatchLibrary({ renderingCandidateIds: next });
+      if (selectedProjectIdRef.current === projectId) {
+        const next = new Set(renderingCandidateIds);
+        next.delete(candidate.id);
+        dispatchLibrary({ renderingCandidateIds: next });
+      }
     }
   }
 
   async function cancelRenderArtifact(render: RenderArtifact) {
+    if (render.project_id !== selectedProjectIdRef.current) return;
     try {
       const cancelled = await api.cancelRender(render.id);
+      if (render.project_id !== selectedProjectIdRef.current) return;
       dispatchLibrary({
         renders: upsertRender(renders, cancelled),
         renderActionErr: null,
       });
     } catch (e) {
-      dispatchLibrary({ renderActionErr: errorMessage(e) });
+      if (render.project_id === selectedProjectIdRef.current) {
+        dispatchLibrary({ renderActionErr: errorMessage(e) });
+      }
     }
   }
 
   async function deleteRenderArtifact(render: RenderArtifact) {
+    if (render.project_id !== selectedProjectIdRef.current) return;
     try {
       await api.deleteRender(render.id);
+      if (render.project_id !== selectedProjectIdRef.current) return;
       const nextLabels = { ...renderLabels };
       delete nextLabels[render.id];
       dispatchLibrary({
@@ -296,13 +482,17 @@ export function LibraryPage() {
         renderActionErr: null,
       });
     } catch (e) {
-      dispatchLibrary({ renderActionErr: errorMessage(e) });
+      if (render.project_id === selectedProjectIdRef.current) {
+        dispatchLibrary({ renderActionErr: errorMessage(e) });
+      }
     }
   }
 
   async function addRenderLabel(render: RenderArtifact, kind: RenderLabelKind) {
+    if (render.project_id !== selectedProjectIdRef.current) return;
     try {
       const label = await api.addRenderLabel(render.id, kind);
+      if (render.project_id !== selectedProjectIdRef.current) return;
       dispatchLibrary({
         renderLabels: {
           ...renderLabels,
@@ -311,13 +501,17 @@ export function LibraryPage() {
         renderActionErr: null,
       });
     } catch (e) {
-      dispatchLibrary({ renderActionErr: errorMessage(e) });
+      if (render.project_id === selectedProjectIdRef.current) {
+        dispatchLibrary({ renderActionErr: errorMessage(e) });
+      }
     }
   }
 
   async function deleteRenderLabel(render: RenderArtifact, label: RenderLabel) {
+    if (render.project_id !== selectedProjectIdRef.current) return;
     try {
       await api.deleteRenderLabel(render.id, label.id);
+      if (render.project_id !== selectedProjectIdRef.current) return;
       dispatchLibrary({
         renderLabels: {
           ...renderLabels,
@@ -326,7 +520,9 @@ export function LibraryPage() {
         renderActionErr: null,
       });
     } catch (e) {
-      dispatchLibrary({ renderActionErr: errorMessage(e) });
+      if (render.project_id === selectedProjectIdRef.current) {
+        dispatchLibrary({ renderActionErr: errorMessage(e) });
+      }
     }
   }
 
@@ -456,10 +652,40 @@ export function LibraryPage() {
         <RollupSection rollup={rollup} error={rollupErr} />
       </Section>
 
+      <Section title="Project">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Active project"
+            value={selectedProjectId ?? ""}
+            onChange={(event) => chooseProject(Number(event.target.value))}
+            disabled={projects.length === 0 || projectDeleting}
+            className="min-w-0 max-w-full rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-xs font-mono text-zinc-100 disabled:cursor-not-allowed disabled:opacity-50 sm:w-80"
+          >
+            {projects.length === 0 && <option value="">no projects</option>}
+            {projects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.id} | {project.name}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            aria-label="Delete selected project"
+            title="Delete selected project"
+            onClick={() => void deleteSelectedProject()}
+            disabled={!selectedProject || projectDeleting}
+            className="rounded border border-red-900/80 bg-red-950/50 px-2.5 py-1.5 text-xs text-red-200 hover:bg-red-900/60 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {projectDeleting ? "deleting…" : "delete"}
+          </button>
+        </div>
+        {projectErr && <p className="mt-2 text-xs text-red-400">{projectErr}</p>}
+      </Section>
+
       <Section title="Transition graph">
         <TransitionGraphSection
-          projects={projects}
-          result={graphResult}
+          project={selectedProject}
+          result={selectedGraphResult}
           error={graphErr}
           building={graphBuilding}
           renderingCandidateIds={renderingCandidateIds}
@@ -468,9 +694,19 @@ export function LibraryPage() {
         />
       </Section>
 
+      <Section title="Local set">
+        <SetPlannerSection
+          tracks={tracks}
+          state={selectedPlanState}
+          error={planErr}
+          building={planBuilding}
+          onBuild={(trackHashes, energyArc) => void buildLocalSet(trackHashes, energyArc)}
+        />
+      </Section>
+
       <Section title="Renders">
         <RenderPanel
-          renders={renders}
+          renders={selectedRenders}
           labelsByRender={renderLabels}
           error={rendersErr}
           actionError={renderActionErr}
@@ -525,9 +761,15 @@ type LibraryState = {
   rollup: LabelRollup | null;
   rollupErr: string | null;
   projects: Project[];
+  selectedProjectId: number | null;
+  projectDeleting: boolean;
+  projectErr: string | null;
   graphResult: CandidateGraphBuildResult | null;
   graphErr: string | null;
   graphBuilding: boolean;
+  planState: ProjectPlanState | null;
+  planErr: string | null;
+  planBuilding: boolean;
   renders: RenderArtifact[];
   renderLabels: Record<number, RenderLabel[]>;
   rendersErr: string | null;
@@ -546,9 +788,15 @@ const INITIAL_LIBRARY_STATE: LibraryState = {
   rollup: null,
   rollupErr: null,
   projects: [],
+  selectedProjectId: null,
+  projectDeleting: false,
+  projectErr: null,
   graphResult: null,
   graphErr: null,
   graphBuilding: false,
+  planState: null,
+  planErr: null,
+  planBuilding: false,
   renders: [],
   renderLabels: {},
   rendersErr: null,
@@ -563,6 +811,25 @@ function libraryReducer(
   patch: Partial<LibraryState>,
 ): LibraryState {
   return { ...state, ...patch };
+}
+
+function selectProject(
+  projects: Project[],
+  selectedProjectId: number | null,
+): Project | null {
+  return (
+    projects.find((project) => project.id === selectedProjectId) ??
+    projects[0] ??
+    null
+  );
+}
+
+function upsertProject(projects: Project[], project: Project): Project[] {
+  const existing = projects.findIndex((item) => item.id === project.id);
+  if (existing === -1) return [project, ...projects];
+  const next = [...projects];
+  next[existing] = project;
+  return next;
 }
 
 // ---------------------------------------------------------------------------

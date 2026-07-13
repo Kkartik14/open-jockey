@@ -20,6 +20,7 @@ import numpy as np
 
 from aidj.candidate_graph import tempo_match_ratio as recompute_tempo_match_ratio
 from aidj.config import settings
+from aidj.mix_policy import transition_timing_policy
 from aidj.store import (
     analysis_labels,
     candidates,
@@ -28,6 +29,7 @@ from aidj.store import (
     track_profiles,
     tracks,
 )
+from aidj.store.hashing import hash_file
 from aidj.store.models import (
     AnalysisLabelKind,
     CandidateVerification,
@@ -53,20 +55,9 @@ OUTPUT_SAMPLE_RATE = 44_100
 OUTPUT_CHANNELS = 2
 SILENCE_THRESHOLD_DBFS = -60.0
 HIGH_STRETCH_WARNING_PCT = 6.0
-
-_PREFERRED_TRANSITION_SEC = 8.0
-_MIN_TRANSITION_SEC = 2.0
-_PREFERRED_SOURCE_LEAD_IN_SEC = 12.0
-_PREFERRED_TARGET_TAIL_SEC = 24.0
-
-_PHRASE_TRANSITION_SEC = 0.75
-_PHRASE_MIN_TRANSITION_SEC = 0.25
-_PHRASE_SOURCE_LEAD_IN_SEC = 4.0
-_PHRASE_TARGET_TAIL_SEC = 12.0
-
-_ECHO_TRANSITION_SEC = 4.0
-_ECHO_SOURCE_LEAD_IN_SEC = 2.0
-_ECHO_TARGET_TAIL_SEC = 18.0
+RENDERER_VERSION = "5"
+OUTPUT_TRUE_PEAK_TARGET_DBFS = -2.0
+OUTPUT_LIMIT_LINEAR = 0.75
 
 SUPPORTED_TECHNIQUES: frozenset[RenderTechnique] = frozenset(RenderTechnique)
 
@@ -150,7 +141,11 @@ def render_candidate(
 
     if not force:
         cached = render_artifacts.latest_completed(candidate_id, prepared.technique)
-        if cached is not None:
+        if (
+            cached is not None
+            and cached.request_config == prepared.request_config
+            and artifact_path(cached).is_file()
+        ):
             return cached
 
     active = render_artifacts.find_running(candidate_id, prepared.technique)
@@ -213,18 +208,42 @@ def prepare_render(
         raise RenderValidationError(f"source file missing: {from_track.source_path}")
     if not to_path.is_file():
         raise RenderValidationError(f"target file missing: {to_track.source_path}")
+    try:
+        if hash_file(from_path) != from_track.content_hash:
+            raise RenderValidationError("source file content changed since ingest")
+        if hash_file(to_path) != to_track.content_hash:
+            raise RenderValidationError("target file content changed since ingest")
+    except OSError as exc:
+        raise RenderValidationError(f"could not verify source content: {exc}") from exc
 
     from_probe = probe_audio(from_path)
     to_probe = probe_audio(to_path)
     warnings = _base_warnings(candidate)
     snapshot = _confidence_snapshot(candidate, warnings)
 
+    assessment = next(
+        (
+            item
+            for item in candidate.scores.assessments
+            if item.technique.value == selected.value and item.feasible
+        ),
+        None,
+    )
     ratio_source = "candidate"
-    ratio = candidate.scores.tempo_match_ratio
-    if ratio is None:
+    ratio = (
+        assessment.tempo_match_ratio
+        if assessment is not None
+        else candidate.scores.tempo_match_ratio
+    )
+    if selected is RenderTechnique.ECHO_OUT:
+        # Echo-out is the safe bridge between unrelated tempo regions. Its
+        # overlap is deliberately short and the incoming track stays native.
+        ratio = 1.0
+        ratio_source = "technique_native_tempo"
+    elif ratio is None:
         ratio = recompute_tempo_match_ratio(candidate.scores.from_bpm, candidate.scores.to_bpm)
         ratio_source = "renderer_recomputed"
-    stretch_pct = abs(ratio - 1.0) * 100.0
+    stretch_pct = (max(ratio, 1.0 / ratio) - 1.0) * 100.0
     if stretch_pct > HIGH_STRETCH_WARNING_PCT:
         warnings.append(f"tempo stretch is high: {stretch_pct:.1f}%")
 
@@ -234,10 +253,12 @@ def prepare_render(
         to_cue_sec=candidate.scores.to_cue_sec,
         from_duration_sec=from_probe.duration_sec,
         to_duration_sec=to_probe.duration_sec,
+        from_bpm=candidate.scores.from_bpm,
         tempo_match_ratio=ratio,
         warnings=warnings,
     )
     request_config = RenderRequestConfig(
+        renderer_version=RENDERER_VERSION,
         source_anchor_policy=SourceAnchorPolicy.KEEP_OUTGOING_TEMPO,
         from_cue_sec=candidate.scores.from_cue_sec,
         to_cue_sec=candidate.scores.to_cue_sec,
@@ -620,6 +641,7 @@ def _derive_timing(
     to_cue_sec: float,
     from_duration_sec: float,
     to_duration_sec: float,
+    from_bpm: float,
     tempo_match_ratio: float,
     warnings: list[str],
 ) -> RenderTiming:
@@ -632,9 +654,13 @@ def _derive_timing(
     if tempo_match_ratio <= 0:
         raise RenderValidationError("tempo_match_ratio must be positive")
 
-    preferred_transition, min_transition, preferred_lead, preferred_tail = _timing_defaults(
-        technique
-    )
+    try:
+        preferred_transition, min_transition, preferred_lead, preferred_tail = _timing_defaults(
+            technique,
+            from_bpm,
+        )
+    except ValueError as exc:
+        raise RenderValidationError(str(exc)) from exc
     source_pre = from_cue_sec
     source_post = from_duration_sec - from_cue_sec
     target_post_output = (to_duration_sec - to_cue_sec) / tempo_match_ratio
@@ -671,26 +697,16 @@ def _derive_timing(
     )
 
 
-def _timing_defaults(technique: RenderTechnique) -> tuple[float, float, float, float]:
-    if technique is RenderTechnique.PHRASE_SWAP:
-        return (
-            _PHRASE_TRANSITION_SEC,
-            _PHRASE_MIN_TRANSITION_SEC,
-            _PHRASE_SOURCE_LEAD_IN_SEC,
-            _PHRASE_TARGET_TAIL_SEC,
-        )
-    if technique is RenderTechnique.ECHO_OUT:
-        return (
-            _ECHO_TRANSITION_SEC,
-            _MIN_TRANSITION_SEC,
-            _ECHO_SOURCE_LEAD_IN_SEC,
-            _ECHO_TARGET_TAIL_SEC,
-        )
+def _timing_defaults(
+    technique: RenderTechnique,
+    from_bpm: float,
+) -> tuple[float, float, float, float]:
+    timing = transition_timing_policy(technique.value, from_bpm)
     return (
-        _PREFERRED_TRANSITION_SEC,
-        _MIN_TRANSITION_SEC,
-        _PREFERRED_SOURCE_LEAD_IN_SEC,
-        _PREFERRED_TARGET_TAIL_SEC,
+        timing.preferred_transition_sec,
+        timing.minimum_transition_sec,
+        timing.source_lead_in_sec,
+        timing.target_tail_sec,
     )
 
 
@@ -704,6 +720,7 @@ def _filter_complex(prepared: PreparedRender) -> str:
     )
     transition = _sec(timing.transition_length_sec)
     lead = _sec(timing.source_lead_in_sec)
+    master = _master_chain(prepared.request_config.loudness_target_lufs)
 
     if prepared.technique is RenderTechnique.FILTER_BLEND:
         delay_ms = max(0, int(round(timing.source_lead_in_sec * 1000)))
@@ -711,20 +728,33 @@ def _filter_complex(prepared: PreparedRender) -> str:
             f"{source},lowpass=f=5000,afade=t=out:st={lead}:d={transition}[s];"
             f"{target},highpass=f=80,afade=t=in:st=0:d={transition},"
             f"adelay={delay_ms}:all=1[t];"
-            "[s][t]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95[out]"
+            "[s][t]amix=inputs=2:duration=longest:normalize=0,"
+            f"{master}[out]"
         )
     if prepared.technique is RenderTechnique.ECHO_OUT:
         return (
             f"{source},aecho=0.8:0.9:500|1000:0.35|0.2,"
             f"afade=t=out:st={lead}:d={transition}[s];"
             f"{target},afade=t=in:st=0:d={transition}[t];"
-            f"[s][t]acrossfade=d={transition}:c1=tri:c2=tri,alimiter=limit=0.95[out]"
+            f"[s][t]acrossfade=d={transition}:c1=tri:c2=tri,"
+            f"{master}[out]"
         )
     curve = "qsin" if prepared.technique is RenderTechnique.PHRASE_SWAP else "tri"
     return (
         f"{source}[s];"
         f"{target}[t];"
-        f"[s][t]acrossfade=d={transition}:c1={curve}:c2={curve},alimiter=limit=0.95[out]"
+        f"[s][t]acrossfade=d={transition}:c1={curve}:c2={curve},"
+        f"{master}[out]"
+    )
+
+
+def _master_chain(loudness_target_lufs: float) -> str:
+    # `level=false` is essential: alimiter's default makeup gain can lift a
+    # limited signal back to 0 dBFS and create inter-sample peaks after AAC.
+    return (
+        f"loudnorm=I={_sec(loudness_target_lufs)}:"
+        f"TP={_sec(OUTPUT_TRUE_PEAK_TARGET_DBFS)}:LRA=11,"
+        f"alimiter=limit={_sec(OUTPUT_LIMIT_LINEAR)}:level=false:latency=true"
     )
 
 

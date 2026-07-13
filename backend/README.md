@@ -33,11 +33,17 @@ backend/
 │   │   ├── hashing.py          # streaming sha256 + derivation_key()
 │   │   ├── cache.py            # content-addressed cache primitives
 │   │   ├── tracks.py           # Track repository (ingest/get/list_all/delete)
+│   │   ├── track_profiles.py   # canonical profile persistence + staleness
+│   │   ├── projects.py         # project + persisted local-plan repository
+│   │   ├── candidates.py       # stable transition-edge reconciliation
 │   │   ├── jobs.py             # Job queue (enqueue/claim_next/complete/fail)
 │   │   ├── render_artifacts.py # RenderArtifact lifecycle
 │   │   └── render_labels.py    # Render listening labels + rollups
-│   ├── candidate_graph.py      # deterministic transition candidate graph
+│   ├── energy_analysis.py      # local ffmpeg/NumPy energy intelligence
 │   ├── profile_builder.py      # canonical TrackProfile builder
+│   ├── candidate_graph.py      # deterministic technique-aware graph v2
+│   ├── mix_policy.py           # shared beat/bar-relative timing policy
+│   ├── local_planner.py        # exact/beam deterministic set ordering
 │   ├── transition_renderer.py  # ffmpeg transition renderer
 │   └── plugins/                # plugin runtime (host side)
 │       ├── __init__.py
@@ -110,6 +116,8 @@ Open <http://127.0.0.1:8000/docs> while the server runs for the live OpenAPI spe
 | GET | `/api/projects` | `list[Project]` |
 | POST | `/api/projects/{id}/candidates/build` | `CandidateGraphBuildResult` |
 | GET | `/api/projects/{id}/candidates` | `list[TransitionCandidate]` |
+| POST | `/api/projects/{id}/plan/build` | `ProjectPlanState` |
+| GET | `/api/projects/{id}/plan` | `ProjectPlanState` |
 | POST | `/api/projects/{id}/candidates/{candidate_id}/render` | `RenderArtifact` |
 | GET | `/api/projects/{id}/renders` | `list[RenderArtifact]` |
 | GET | `/api/renders/{render_id}` | `RenderArtifact` |
