@@ -1,8 +1,7 @@
 """Project repository.
 
-Projects own Phase 3 transition candidates and later planner/render artifacts.
-The table already existed as a schema stub; this module turns it into a real
-store boundary without changing the schema.
+Projects own transition candidates, persisted local plans, and render artifacts.
+The table began as a schema stub; this module is now its typed store boundary.
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import json
 from typing import Any
 
 from aidj.store import db
-from aidj.store.models import Project
+from aidj.store.models import LocalSetPlan, Project
 
 
 def create(
@@ -48,6 +47,30 @@ def list_recent(*, limit: int = 100) -> list[Project]:
         (limit,),
     )
     return [Project.from_row(r) for r in rows]
+
+
+def save_plan(project_id: int, plan: LocalSetPlan) -> Project | None:
+    """Persist a canonical local plan and advance the project's update clock."""
+    if plan.project_id != project_id:
+        raise ValueError("plan project_id does not match the project being updated")
+    validated = LocalSetPlan.model_validate(plan.model_dump())
+    cur = db.execute(
+        "UPDATE projects SET plan_json=?, updated_at=datetime('now') WHERE id=?",
+        (validated.model_dump_json(), project_id),
+    )
+    if cur.rowcount == 0:
+        return None
+    return get(project_id)
+
+
+def clear_plan(project_id: int) -> Project | None:
+    cur = db.execute(
+        "UPDATE projects SET plan_json=NULL, updated_at=datetime('now') WHERE id=?",
+        (project_id,),
+    )
+    if cur.rowcount == 0:
+        return None
+    return get(project_id)
 
 
 def delete(project_id: int) -> bool:

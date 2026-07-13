@@ -25,6 +25,16 @@ def list_for_project(project_id: int, *, limit: int = 1000) -> list[TransitionCa
     return [TransitionCandidate.from_row(r) for r in rows]
 
 
+def list_all_for_project(project_id: int) -> list[TransitionCandidate]:
+    """Unbounded internal read used by graph reconciliation and planning."""
+    rows = db.fetch_all(
+        "SELECT * FROM candidates WHERE project_id=? "
+        "ORDER BY json_extract(scores_json, '$.score') DESC, id ASC",
+        (project_id,),
+    )
+    return [TransitionCandidate.from_row(r) for r in rows]
+
+
 def get(candidate_id: int) -> TransitionCandidate | None:
     row = db.fetch_one("SELECT * FROM candidates WHERE id=?", (candidate_id,))
     return TransitionCandidate.from_row(row) if row else None
@@ -76,7 +86,7 @@ def replace_for_project(
                 db.get_conn().execute("DELETE FROM candidates WHERE id=?", (row["id"],))
         for candidate in built:
             _upsert(candidate)
-    return list_for_project(project_id)
+    return list_all_for_project(project_id)
 
 
 def _key(candidate: TransitionCandidate) -> CandidateKey:

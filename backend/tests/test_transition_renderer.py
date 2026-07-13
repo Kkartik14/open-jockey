@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from aidj.candidate_graph import build_candidate_graph
@@ -18,6 +21,7 @@ from aidj.store import (
 )
 from aidj.store._timestamps import utc_now_iso
 from aidj.store.models import (
+    CURRENT_PROFILE_VERSION,
     AnalysisLabelKind,
     AnalysisStatus,
     Beat,
@@ -31,9 +35,13 @@ from aidj.store.models import (
     TempoBlock,
     TrackProfile,
     TransitionTechnique,
+    VocalsBlock,
+    VocalWindow,
 )
 from aidj.transition_renderer import (
     RenderValidationError,
+    _derive_timing,
+    _filter_complex,
     _render_technique,
     artifact_path,
     cancel_render,
@@ -68,12 +76,12 @@ def _profile(track_hash: str, *, bpm: float, run_id: int | None) -> TrackProfile
     beats = [Beat(time_sec=round(i * (60.0 / bpm), 3), is_downbeat=(i % 4 == 0)) for i in range(64)]
     key_prov = FieldProvenance(source="essentia@0.1.0", analysis_run_id=None)
     return TrackProfile(
-        profile_version=1,
+        profile_version=CURRENT_PROFILE_VERSION,
         track_hash=track_hash,
         built_at=utc_now_iso(),
         readiness=Readiness.PARTIAL,
         completeness_score=0.7,
-        fields=CompletenessFields(has_beat_grid=True, has_key=True),
+        fields=CompletenessFields(has_beat_grid=True, has_key=True, has_vocals=True),
         tempo=TempoBlock(bpm=bpm, confidence=0.9, provenance=prov),
         beat_grid=BeatGridBlock(
             beats=beats,
@@ -87,6 +95,17 @@ def _profile(track_hash: str, *, bpm: float, run_id: int | None) -> TrackProfile
             camelot="8B",
             confidence=0.85,
             provenance=key_prov,
+        ),
+        vocals=VocalsBlock(
+            windows=[
+                VocalWindow(
+                    start_sec=0.0,
+                    end_sec=beats[-1].time_sec + 2.0,
+                    is_vocal=False,
+                    confidence=1.0,
+                )
+            ],
+            provenance=prov,
         ),
     )
 
@@ -128,6 +147,97 @@ def _render_project(
     candidate = next(edge for edge in result.candidates if edge.from_track == left)
     assert candidate.id is not None
     return project, candidate
+
+
+def test_render_windows_follow_musical_bars_instead_of_fixed_seconds() -> None:
+    fast = _derive_timing(
+        technique=RenderTechnique.LONG_CROSSFADE,
+        from_cue_sec=40.0,
+        to_cue_sec=20.0,
+        from_duration_sec=120.0,
+        to_duration_sec=120.0,
+        from_bpm=120.0,
+        tempo_match_ratio=1.0,
+        warnings=[],
+    )
+    slow = _derive_timing(
+        technique=RenderTechnique.LONG_CROSSFADE,
+        from_cue_sec=40.0,
+        to_cue_sec=20.0,
+        from_duration_sec=120.0,
+        to_duration_sec=120.0,
+        from_bpm=60.0,
+        tempo_match_ratio=1.0,
+        warnings=[],
+    )
+
+    assert fast.transition_length_sec == pytest.approx(16.0)
+    assert slow.transition_length_sec == pytest.approx(32.0)
+    assert slow.source_lead_in_sec == pytest.approx(fast.source_lead_in_sec * 2.0)
+
+
+def test_master_limiter_disables_makeup_gain(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path, right_bpm=82.0)
+    prepared = prepare_render(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.ECHO_OUT,
+    )
+
+    filter_graph = _filter_complex(prepared)
+
+    assert "loudnorm=I=-14:TP=-2:LRA=11" in filter_graph
+    assert "alimiter=limit=0.75:level=false:latency=true" in filter_graph
+
+
+def test_echo_out_render_has_no_audible_hole_during_the_handoff(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path, right_bpm=111.0)
+
+    render = render_candidate(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.ECHO_OUT,
+        force=True,
+    )
+
+    assert render.status is RenderStatus.COMPLETED
+    assert render.actuals is not None
+    assert render.actuals.transition_dip_db is not None
+    assert render.actuals.transition_dip_db < 6.0
+    raw = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(artifact_path(render)),
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "f32le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60.0,
+    ).stdout
+    samples = np.frombuffer(raw, dtype=np.float32)
+    frame_size = 800
+    frames = samples[: samples.size - (samples.size % frame_size)].reshape(-1, frame_size)
+    rms_dbfs = 20.0 * np.log10(np.maximum(np.sqrt(np.mean(np.square(frames), axis=1)), 1e-9))
+    config = render.request_config
+    transition_start = int(config.source_lead_in_sec * 10)
+    transition_end = int((config.source_lead_in_sec + config.transition_length_sec) * 10)
+    before = rms_dbfs[max(0, transition_start - 10) : transition_start]
+    during = rms_dbfs[transition_start:transition_end]
+    after = rms_dbfs[transition_end : transition_end + 10]
+    reference_dbfs = min(float(np.median(before)), float(np.median(after)))
+    transition_floor_dbfs = float(np.percentile(during, 10))
+
+    assert math.isfinite(transition_floor_dbfs)
+    assert reference_dbfs - transition_floor_dbfs < 6.0
 
 
 @pytest.mark.parametrize(
@@ -202,6 +312,63 @@ def test_prepare_render_warns_when_analyzer_labels_are_missing(tmp_aidj, tmp_pat
     )
     assert prepared.request_config.confidence_snapshot.from_beat_labels == []
     assert prepared.request_config.tempo_match_ratio_source == "candidate"
+
+
+def test_half_time_pair_keeps_native_playback_speed(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path, right_bpm=62.0)
+
+    prepared = prepare_render(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.LONG_CROSSFADE,
+    )
+
+    assert prepared.request_config.tempo_match_ratio == pytest.approx(1.0)
+    assert prepared.request_config.tempo_match_ratio_source == "candidate"
+
+
+def test_echo_bridge_never_stretches_unrelated_tempo(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path, right_bpm=82.0)
+
+    prepared = prepare_render(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.ECHO_OUT,
+    )
+
+    assert prepared.request_config.tempo_match_ratio == 1.0
+    assert prepared.request_config.tempo_match_ratio_source == "technique_native_tempo"
+
+
+def test_missing_cached_artifact_is_rendered_again(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path)
+    first = render_candidate(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.LONG_CROSSFADE,
+        force=True,
+    )
+    artifact_path(first).unlink()
+
+    second = render_candidate(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.LONG_CROSSFADE,
+        force=False,
+    )
+
+    assert second.id != first.id
+    assert artifact_path(second).is_file()
+
+
+def test_prepare_render_rejects_source_bytes_changed_after_ingest(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path)
+    source = tracks.get(candidate.from_track)
+    assert source is not None
+    Path(source.source_path).write_bytes(b"replaced after analysis")
+
+    with pytest.raises(RenderValidationError, match="content changed since ingest"):
+        prepare_render(project.id, candidate.id)
 
 
 def test_silent_render_fails_non_silence_gate(tmp_aidj, tmp_path: Path) -> None:

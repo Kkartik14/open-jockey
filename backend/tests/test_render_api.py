@@ -14,6 +14,7 @@ from aidj.candidate_graph import build_candidate_graph
 from aidj.store import db, projects, render_artifacts, track_profiles, tracks
 from aidj.store._timestamps import utc_now_iso
 from aidj.store.models import (
+    CURRENT_PROFILE_VERSION,
     Beat,
     BeatGridBlock,
     CompletenessFields,
@@ -51,7 +52,7 @@ def _profile(track_hash: str, *, bpm: float) -> TrackProfile:
     beats = [Beat(time_sec=round(i * (60.0 / bpm), 3), is_downbeat=(i % 4 == 0)) for i in range(64)]
     key_prov = FieldProvenance(source="essentia@0.1.0", analysis_run_id=None)
     return TrackProfile(
-        profile_version=1,
+        profile_version=CURRENT_PROFILE_VERSION,
         track_hash=track_hash,
         built_at=utc_now_iso(),
         readiness=Readiness.PARTIAL,
@@ -297,6 +298,9 @@ def test_lifespan_recovers_stale_running_render(tmp_aidj, tmp_path: Path) -> Non
         "UPDATE render_artifacts SET started_at=? WHERE id=?",
         ("2020-01-01 00:00:00", running.id),
     )
+    orphan = tmp_aidj.projects_root / str(project.id) / "renders" / "render-orphan.m4a"
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.write_bytes(b"orphan")
 
     with TestClient(app) as c:
         response = c.get(f"/api/renders/{running.id}")
@@ -304,6 +308,7 @@ def test_lifespan_recovers_stale_running_render(tmp_aidj, tmp_path: Path) -> Non
     assert response.status_code == 200
     assert response.json()["status"] == RenderStatus.FAILED.value
     assert "RUNNING" in response.json()["error"]
+    assert not orphan.exists()
 
 
 def test_render_request_rejects_extra_fields(client: TestClient, tmp_path: Path) -> None:

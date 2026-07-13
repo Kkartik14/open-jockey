@@ -1,6 +1,6 @@
 # open-jockey
 
-> A personal, local-first AI DJ — *in active development*. Goal: point it at a folder of music, get back a continuous DJ-style mix, with audio never leaving your machine. **Today the analyzer/labeling/profile layers, an experimental Transition Candidate Graph, and a first transition renderer exist. Planner and full-set mix generation do not.**
+> A personal, local-first AI DJ — *in active development*. Goal: point it at a folder of music, get back a continuous DJ-style mix, with audio never leaving your machine. **Today local analysis, energy-enriched profiles, Transition Candidate Graph v3, a deterministic set planner, and individual transition rendering exist. Full-set audio assembly does not.**
 
 The design splits the work into four layers (see [How it works](#how-it-works)). When complete, open-jockey will do the analysis, planning, and rendering locally so a folder of songs becomes a continuous set without manual beatmatching, cue points, or transition planning. The diagram below describes the *design target*; the [Status](#status) and [Roadmap](#roadmap) sections describe what's actually built today.
 
@@ -8,24 +8,26 @@ The design splits the work into four layers (see [How it works](#how-it-works)).
 
 - **No streaming integration** (Spotify, Apple Music, AudioShake, Music AI, etc.). Your library stays where it is.
 - **No cloud audio processing.** Beat detection, key detection, stem separation, time-stretching, EQ, and rendering all run on your machine.
-- **An LLM is used only for high-level planning** — it sees structured metadata about each track (BPM, key, energy curve, sections) and decides ordering and transitions. It never sees the audio. Provider-neutral; v1 ships with Claude.
+- **No LLM is required.** The local planner orders tracks and selects concrete graph candidates using exact dynamic programming for small sets and deterministic beam search for larger sets. A future LLM may express high-level intent, but it must remain behind the same graph validator and never needs the audio.
 
 ## Status
 
-**Phase 0 + Phase 1 done. Phase 2 partly done. Phase 3 experimental. Phase 4 first pass landed. Planner/full-set work has not started.**
+**Phase 0 + Phase 1 done. Phase 2 partly done. Graph v3, the renderer, and the deterministic planner baseline have landed. Full-set assembly has not.**
 
 What's actually built today:
 
 - ✅ Phase 0 foundation — project store (SQLite + content-addressed cache), plugin runtime (uv-managed subprocess per plugin), FastAPI app, React/Vite frontend, full pytest suite.
-- ✅ Phase 1 analyzer pipeline — `BeatGridAnalysis` + `KeyAnalysis` schemas, atomic `analysis_runs` lifecycle (claim-token, force, stale recovery), analyze API + dual beat-grid UI with click-track verification, 8 structured failure-mode labels with per-analyzer / per-genre rollup. Plugins: `allin1` (local — currently broken on `madmom` import; quarantined behind `allin1_remote`), `allin1_remote` (Modal GPU, cloud-audio-gated), `librosa` (local baseline), `essentia` (locked, real-hardware run unverified). `madmom_msaf` quarantined.
-- 🚧 Phase 2 — Canonical Track Intelligence (3 of 8 steps in): `TrackProfile` contract + provenance + readiness, `track_profiles` repository, deterministic profile builder, thin profile API (`GET/POST .../profile`, `GET /profiles/coverage`). **Still to do**: energy analyzer, lazy demucs + vocal windows, batch profile build, profile-coverage UI, label-driven analyzer selection. **Real-track analyzer output has been generated, but click-track PASS/FAIL labels still need human listening** — see `private/plan.md`.
-- 🚧 Phase 3 — Transition Candidate Graph: typed `Project`/`TransitionCandidate` contract, stable candidate identity, project/candidate repositories, deterministic phrase-aligned graph builder, graph API, and a Library inspection panel. Edges are mechanical candidates over current `TrackProfile` data, not proof that the underlying beat grids are musically correct.
-- 🚧 Phase 4 — Transition Renderer first pass: render artifact + render label tables, render API, local ffmpeg execution for every advertised technique (`phrase_swap`, `filter_blend`, `long_crossfade`, `echo_out`), browser-playable render artifacts, cancellation/stale recovery, deletion cleanup, and frontend render/listen/label controls. This can render a transition candidate; it is not a full-set planner or final DJ product.
+- ✅ Phase 1 analyzer pipeline — `BeatGridAnalysis` + `KeyAnalysis` schemas, atomic `analysis_runs` lifecycle (claim-token, force, stale recovery), analyze API + dual beat-grid UI with click-track verification, 8 structured failure-mode labels with per-analyzer / per-genre rollup. Plugins: `allin1` (local — currently broken on `madmom` import; quarantined behind `allin1_remote`), `allin1_remote` (Modal GPU, cloud-audio-gated), `librosa` (local baseline), and `essentia` (locked and exercised on the five-song local bakeoff; key truth still needs listening). `madmom_msaf` is quarantined.
+- 🚧 Phase 2 — Canonical Track Intelligence: `TrackProfile` provenance/readiness, deterministic profile builder, profile API, and a local ffmpeg/NumPy energy analyzer are implemented. **Still to do**: lazy demucs + vocal windows, batch profile build, profile-coverage UI, and label-driven analyzer selection. Analyzer and transition labels still require human listening.
+- 🚧 Phase 3 — Transition Candidate Graph v3: all ordered track pairs are considered through 50 tracks, cue pairs are phrase/section aligned, outgoing peaks and dead-air entries are rejected when energy evidence exists, half/double-time resolution is playback-safe, and each technique has independent feasibility, score dimensions, and native-tempo fallback evidence. Larger libraries use a deterministic multidimensional sparse graph with explicit connectivity bridges. Graph evidence is not proof that its input beat grids are musically correct.
+- 🚧 Phase 4 — Transition Renderer first pass: render artifact + label tables, render API, local ffmpeg execution for all four techniques (`phrase_swap`, `filter_blend`, `long_crossfade`, `echo_out`), beat-relative windows, native-tempo equal-power echo bridges, loudness/limiter and transition-continuity gates, versioned cache reuse, browser playback, cancellation, stale recovery, and deletion cleanup.
+- 🚧 Phase 5 — Deterministic Local Set Planner v1: exact search while the estimated state space fits a 50,000-state budget (currently through 12 tracks), deterministic beam search above it, journey/rise/steady energy arcs, minimum-play chronology, strict full-coverage mode with partial-route diagnostics, persisted plans, API contracts, and a project-scoped Library planning UI.
 
 What's NOT built and what the architecture diagram below describes as *design intent* only:
 
-- ❌ Phase 5 Planner (LLM or local heuristic)
-- ❌ Phases 6–7 plan editing UI, polish
+- ❌ Full-set audio assembly and timeline export
+- ❌ Stem-aware vocal protection, plan editing, and partial full-set re-render
+- ❌ Optional LLM intent adapter
 
 The `stems` SQLite table still exists as an empty stub to reserve the schema; no code populates stems yet.
 
@@ -33,7 +35,7 @@ See [Roadmap](#roadmap) for the full table.
 
 ## How it works
 
-**Design target (not all layers built — see [Status](#status)).** Four layers, with the **Transition Candidate Graph** acting as a hard contract between deterministic analysis and the non-deterministic LLM. Today the Project Store, Analyzer, in-progress canonical `TrackProfile` layer, mechanical Candidate Graph, and first renderer exist; Planner is still-to-do work:
+**Current architecture (full-set assembly is still missing).** The **Transition Candidate Graph** is the hard contract between analysis, planning, and rendering. The planner can rank only concrete cue/technique actions that the graph has declared feasible:
 
 ```
                 +------------------------------------+
@@ -43,10 +45,10 @@ See [Roadmap](#roadmap) for the full table.
                 +-----^---------^----------^---------+
                       |         |          |
 +---------------------+--+   +--+----------+--+   +--+--------------+
-|  ANALYZER              |-->| TRANSITION     |-->|  PLANNER (LLM)  |
+|  ANALYZER              |-->| TRANSITION     |-->|  LOCAL PLANNER  |
 |  - plugin per analyzer |   | CANDIDATE      |   |  - adapter      |
 |  - own venv/subprocess |   | GRAPH          |   |  - picks among  |
-|  - allin1, demucs, …   |   | nodes + edges  |   |    candidates   |
+|  - librosa, essentia   |   | nodes + edges  |   |    candidates   |
 +------------------------+   +----------------+   +--------+--------+
                                                            |
                                                            v
@@ -57,7 +59,7 @@ See [Roadmap](#roadmap) for the full table.
                                                   +-----------------+
 ```
 
-The LLM cannot invent cue bars or pick incompatible transitions, because the graph only contains feasible candidates the analyzer produced. The renderer compiles each chosen technique into deterministic parameter curves (gain, EQ, filter, delay, tempo) and executes them — no creative decisions in the audio path.
+Neither the local planner nor a future LLM adapter can invent cue bars or pick incompatible transitions. The renderer compiles each chosen technique into deterministic gain, EQ, filter, delay, and tempo operations; no model sits in the audio path.
 
 ## Quickstart
 
@@ -107,7 +109,7 @@ open-jockey/
 
 The Python package is named `aidj` — that's the import name and the CLI command. The repo is named `open-jockey`. They don't have to match.
 
-Runtime data (SQLite DB, plugin logs, content-addressed cache) lives in `.aidj/` at the repo root and is gitignored. Safe to delete; it'll be recreated on next boot.
+Runtime data (SQLite DB, plugin logs, content-addressed cache) lives in `.aidj/` at the repo root and is gitignored. This workspace also keeps repo-local uv/Python tooling there. It is regenerable, but do not delete it casually: doing so loses the current DB, renders, caches, logs, and downloaded toolchain.
 
 ## Development
 
@@ -117,7 +119,7 @@ Runtime data (SQLite DB, plugin logs, content-addressed cache) lives in `.aidj/`
 cd backend && uv run pytest -q
 ```
 
-The backend suite is 270+ tests. It covers the store, migrations, API routes, plugin RPC, analyzer runs, labels, waveform peaks, track-profile persistence, candidate graphs, and renderer artifacts.
+The backend suite is 300+ tests. It covers the store, migrations, API routes, plugin RPC, analyzer runs, labels, waveform peaks, energy/profile persistence, candidate graphs, local planning, and renderer artifacts.
 
 ### CLI
 
@@ -140,9 +142,9 @@ uv run aidj serve --reload --port 8000
 | --- | --- | --- |
 | 0 | Project Store, plugin runtime, FastAPI app, frontend skeleton, test suite | done |
 | 1 | Analyzer pipeline (schema/repo/API/plugin contract), `allin1` + `allin1_remote` + `librosa` + `essentia` plugins, dual beat-grid UI, click-track verification, structured failure-mode labels, per-analyzer + per-genre rollup | done (running the bake-off itself is user activity) |
-| 2 | **Canonical Track Intelligence**: `TrackProfile` contract + persistence, deterministic profile builder, local energy analyzer, lazy demucs stem bake-off + vocal windows, batch profile build, profile-coverage UI, label-driven analyzer selection | in progress (builder/API landed; energy/vocals/batch/label-aware selection still open) |
-| 3 | Transition Candidate Graph: cue-point extraction, edge generation, scoring, pruning | experimental mechanical graph landed |
-| 4 | Renderer with automation envelopes, all transition techniques | first pass landed |
-| 5 | Planner: `LocalHeuristicPlanner` baseline + `AnthropicPlanner` with structured outputs + validator | |
-| 6 | Plan editing UI, partial re-render | |
-| 7 | LUFS normalisation, project save/load polish, GPU acceleration | |
+| 2 | **Canonical Track Intelligence**: `TrackProfile` contract + persistence, deterministic profile builder, local energy analyzer, lazy demucs stem bake-off + vocal windows, batch profile build, profile-coverage UI, label-driven analyzer selection | in progress (energy landed; vocals/batch/label-aware selection remain) |
+| 3 | Transition Candidate Graph: cue-point extraction, technique-aware edge generation, scoring, resource pruning | Graph v3 landed; human truth labels remain |
+| 4 | Renderer with beat-relative automation, all transition techniques | first pass landed |
+| 5 | Deterministic local planner with exact/beam search, persisted plan API, and UI | baseline landed |
+| 6 | Full-set assembly, plan editing UI, partial re-render, optional LLM intent adapter | |
+| 7 | Final-set mastering/export polish, project save/load polish, GPU acceleration | |

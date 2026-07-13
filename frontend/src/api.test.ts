@@ -127,14 +127,12 @@ describe("api client contract", () => {
         api.createProject({
           name: "Truth graph",
           intent: "smoke",
-          plan: { target: "contract" },
         }),
       url: "/api/projects",
       method: "POST",
       body: {
         name: "Truth graph",
         intent: "smoke",
-        plan: { target: "contract" },
       },
     },
     {
@@ -151,6 +149,29 @@ describe("api client contract", () => {
       name: "listCandidates",
       call: () => api.listCandidates(7),
       url: "/api/projects/7/candidates",
+    },
+    {
+      name: "getProjectPlan",
+      call: () => api.getProjectPlan(7),
+      url: "/api/projects/7/plan",
+    },
+    {
+      name: "buildProjectPlan",
+      call: () =>
+        api.buildProjectPlan(7, {
+          track_hashes: ["aaa", "bbb"],
+          energy_arc: "journey",
+          require_all: true,
+          min_play_bars: 16,
+        }),
+      url: "/api/projects/7/plan/build",
+      method: "POST",
+      body: {
+        track_hashes: ["aaa", "bbb"],
+        energy_arc: "journey",
+        require_all: true,
+        min_play_bars: 16,
+      },
     },
     {
       name: "renderCandidate",

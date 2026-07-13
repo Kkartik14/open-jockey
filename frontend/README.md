@@ -19,8 +19,10 @@ frontend/
 ├── index.html
 └── src/
     ├── main.tsx                # React root
-    ├── App.tsx                 # the v0 page (health badge, plugins, ingest, tracks, jobs)
+    ├── App.tsx                 # app shell
     ├── api.ts                  # typed API client + response types
+    ├── pages/LibraryPage.tsx   # library, graph, planner, and render workflow
+    ├── components/             # analysis, graph, planner, and render panels
     └── index.css               # tailwind import + a few base styles
 ```
 
@@ -76,4 +78,4 @@ npm install -D vite@latest @vitejs/plugin-react@latest
 
 - Tailwind utility classes only — no CSS modules, no styled-components. Component styles are co-located with the JSX.
 - API calls always go through `api.ts`. Nothing else may call `fetch('/api/…')` directly.
-- Polling intervals are explicit (currently 5s in `App.tsx`). When real-time matters, switch the route to SSE — FastAPI supports it natively.
+- Polling intervals are explicit in `LibraryPage.tsx`. Its Project selector scopes graph, plan, and render work to one visible project id, preserves that choice across list reordering, and falls back coherently after deletion. When real-time matters, switch the route to SSE.

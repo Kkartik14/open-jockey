@@ -16,6 +16,8 @@ from aidj.store import analysis_runs, db, track_profiles, tracks
 from aidj.store.models import (
     CURRENT_PROFILE_VERSION,
     AnalysisStatus,
+    EnergyBlock,
+    FieldProvenance,
     Readiness,
 )
 
@@ -104,6 +106,72 @@ def test_builds_partial_profile_from_librosa(tmp_aidj, tmp_path: Path) -> None:
     assert profile.sections is not None and profile.sections.provenance.source == "librosa@0.1.0"
     # beat_grid + sections, no key/energy/vocals.
     assert profile.completeness_score == 0.5
+
+
+def test_build_profile_adds_local_energy_for_supported_audio(
+    tmp_aidj,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    path = tmp_path / "sample.wav"
+    path.write_bytes(b"synthetic audio fixture")
+    track_hash = tracks.ingest(path).content_hash
+    _upsert_run(track_hash, "librosa", "0.1.0", _beatgrid_output())
+    expected = EnergyBlock(
+        sample_rate_hz=2.0,
+        values=[0.2, 0.8],
+        provenance=FieldProvenance(source=profile_builder.ENERGY_PROVENANCE_SOURCE),
+    )
+    monkeypatch.setattr(profile_builder, "analyze_energy", lambda *_args, **_kwargs: expected)
+
+    profile = profile_builder.build_profile(track_hash)
+
+    assert profile.energy == expected
+    assert profile.fields.has_energy is True
+    assert profile.completeness_score == 0.7
+
+
+def test_reused_energy_refreshes_section_averages_without_redecoding(
+    tmp_aidj,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    path = tmp_path / "sample.wav"
+    path.write_bytes(b"synthetic audio fixture")
+    track_hash = tracks.ingest(path).content_hash
+    _upsert_run(track_hash, "librosa", "0.1.0", _beatgrid_output())
+    measured = EnergyBlock(
+        sample_rate_hz=2.0,
+        values=[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        integrated_lufs=-12.3,
+        section_energy={"intro": 0.5},
+        drop_times_sec=[2.25],
+        build_times_sec=[0.75],
+        provenance=FieldProvenance(source=profile_builder.ENERGY_PROVENANCE_SOURCE),
+    )
+    monkeypatch.setattr(profile_builder, "analyze_energy", lambda *_args, **_kwargs: measured)
+    profile_builder.build_profile(track_hash)
+
+    improved = _beatgrid_output()
+    improved["sections"] = [
+        {"start_sec": 0.0, "end_sec": 1.0, "label": "intro"},
+        {"start_sec": 1.0, "end_sec": 4.0, "label": "drop"},
+    ]
+    _upsert_run(track_hash, "allin1_remote", "0.1.0", improved)
+
+    def unexpected_redecode(*_args, **_kwargs):
+        raise AssertionError("content-hash-stable energy must not be decoded again")
+
+    monkeypatch.setattr(profile_builder, "analyze_energy", unexpected_redecode)
+    rebuilt = profile_builder.build_profile(track_hash, force=True)
+
+    assert rebuilt.energy is not None
+    assert rebuilt.energy.values == measured.values
+    assert rebuilt.energy.integrated_lufs == measured.integrated_lufs
+    assert rebuilt.energy.drop_times_sec == measured.drop_times_sec
+    assert rebuilt.energy.build_times_sec == measured.build_times_sec
+    assert rebuilt.energy.provenance == measured.provenance
+    assert rebuilt.energy.section_energy == {"drop": 0.666667, "intro": 0.0}
 
 
 def test_prefers_allin1_remote_over_librosa(tmp_aidj, tmp_path: Path) -> None:

@@ -7,7 +7,7 @@ import type {
 } from "../api";
 
 type Props = {
-  projects: Project[];
+  project: Project | null;
   result: CandidateGraphBuildResult | null;
   error: string | null;
   building: boolean;
@@ -17,7 +17,7 @@ type Props = {
 };
 
 export function TransitionGraphSection({
-  projects,
+  project,
   result,
   error,
   building,
@@ -25,7 +25,7 @@ export function TransitionGraphSection({
   onBuild,
   onRender,
 }: Props) {
-  const latest = result?.project ?? projects[0] ?? null;
+  const latest = result?.project ?? project;
   const [selectedTechnique, setSelectedTechnique] = useState<Record<number, RenderTechnique>>({});
 
   return (

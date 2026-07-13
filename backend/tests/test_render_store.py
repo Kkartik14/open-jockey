@@ -10,6 +10,7 @@ from aidj.candidate_graph import build_candidate_graph
 from aidj.store import db, projects, render_artifacts, render_labels, track_profiles, tracks
 from aidj.store._timestamps import utc_now_iso
 from aidj.store.models import (
+    CURRENT_PROFILE_VERSION,
     Beat,
     BeatGridBlock,
     CompletenessFields,
@@ -38,7 +39,7 @@ def _profile(track_hash: str, *, bpm: float) -> TrackProfile:
     prov = FieldProvenance(source="librosa@0.1.0", analysis_run_id=None)
     beats = [Beat(time_sec=round(i * (60.0 / bpm), 3), is_downbeat=(i % 4 == 0)) for i in range(96)]
     return TrackProfile(
-        profile_version=1,
+        profile_version=CURRENT_PROFILE_VERSION,
         track_hash=track_hash,
         built_at=utc_now_iso(),
         readiness=Readiness.PARTIAL,
@@ -287,8 +288,7 @@ def test_render_labels_roll_up_by_pair_family(tmp_aidj, tmp_path: Path) -> None:
     rollup = render_labels.rollup_by_technique_and_pair()
 
     assert rollup[(RenderTechnique.FILTER_BLEND, family)] == {
-        RenderLabelKind.GOOD: 1,
-        RenderLabelKind.TOO_ABRUPT: 1,
+        RenderLabelKind.UNUSABLE: 1,
     }
 
 

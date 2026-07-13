@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from aidj import __version__
 from aidj.audio import peaks as audio_peaks
@@ -27,6 +27,13 @@ from aidj.candidate_graph import (
     build_candidate_graph,
 )
 from aidj.config import settings
+from aidj.local_planner import (
+    NoCompleteRouteError,
+    PlannerError,
+    build_local_plan,
+    graph_fingerprint,
+    profile_planning_issue,
+)
 from aidj.plugins.manifest import Hardware
 from aidj.plugins.registry import registry
 from aidj.plugins.runtime import Plugin, PluginError
@@ -49,10 +56,14 @@ from aidj.store.models import (
     AnalysisRun,
     BeatGridAnalysis,
     CandidateGraphBuildResult,
+    EnergyArc,
     Job,
     JobStatus,
     KeyAnalysis,
+    LocalSetPlan,
+    PlanStatus,
     Project,
+    ProjectPlanState,
     RenderArtifact,
     RenderLabel,
     RenderLabelKind,
@@ -67,6 +78,7 @@ from aidj.transition_renderer import (
     RenderValidationError,
     artifact_path,
     cancel_render,
+    cleanup_orphan_render_files,
     recover_stale_running,
     render_candidate,
 )
@@ -184,7 +196,6 @@ class CreateProjectRequest(BaseModel):
 
     name: str = Field(min_length=1, max_length=200)
     intent: str | None = Field(default=None, max_length=2000)
-    plan: dict[str, Any] | None = None
 
 
 class BuildCandidateGraphRequest(BaseModel):
@@ -197,6 +208,22 @@ class BuildCandidateGraphRequest(BaseModel):
         le=5,
     )
     force: bool = True
+
+
+class BuildLocalPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    track_hashes: list[str] = Field(min_length=1)
+    energy_arc: EnergyArc = EnergyArc.JOURNEY
+    require_all: bool = True
+    min_play_bars: int = Field(default=16, ge=0, le=256)
+    beam_width: int = Field(default=256, ge=1, le=4096)
+
+    @model_validator(mode="after")
+    def _track_hashes_are_unique(self):
+        if len(set(self.track_hashes)) != len(self.track_hashes):
+            raise ValueError("track_hashes must be unique")
+        return self
 
 
 class RenderCandidateRequest(BaseModel):
@@ -298,6 +325,9 @@ async def lifespan(app: FastAPI):
     recovered_renders = recover_stale_running()
     if recovered_renders:
         log.info("recovered %d stale render row(s) on startup", recovered_renders)
+    removed_orphans = cleanup_orphan_render_files()
+    if removed_orphans:
+        log.info("removed %d orphan render artifact(s) on startup", removed_orphans)
     log.info("aidj %s ready (store=%s)", __version__, s.store_root)
     try:
         yield
@@ -864,7 +894,7 @@ def get_profile_coverage() -> ProfileCoverageResponse:
 @app.post("/api/projects", response_model=Project, status_code=201)
 def create_project(body: CreateProjectRequest) -> Project:
     try:
-        return projects.create(body.name, intent=body.intent, plan=body.plan)
+        return projects.create(body.name, intent=body.intent)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -920,6 +950,99 @@ def list_project_candidates(
     if projects.get(project_id) is None:
         raise HTTPException(status_code=404, detail=f"project not found: {project_id}")
     return candidates.list_for_project(project_id, limit=limit)
+
+
+@app.get(
+    "/api/projects/{project_id}/plan",
+    response_model=ProjectPlanState,
+)
+def get_project_plan(project_id: int) -> ProjectPlanState:
+    project = projects.get(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"project not found: {project_id}")
+    return _project_plan_state(project)
+
+
+@app.post(
+    "/api/projects/{project_id}/plan/build",
+    response_model=ProjectPlanState,
+)
+def build_project_plan(project_id: int, body: BuildLocalPlanRequest) -> ProjectPlanState:
+    if projects.get(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"project not found: {project_id}")
+    try:
+        plan = build_local_plan(
+            project_id,
+            track_hashes=body.track_hashes,
+            energy_arc=body.energy_arc,
+            require_all=body.require_all,
+            min_play_bars=body.min_play_bars,
+            beam_width=body.beam_width,
+        )
+    except NoCompleteRouteError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "no_complete_route",
+                "message": str(exc),
+                "best_partial_track_order": exc.best_partial.ordered_track_hashes,
+                "unplanned_tracks": exc.unplanned_track_hashes,
+                "issues": exc.issues,
+            },
+        ) from exc
+    except PlannerError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    live_fingerprint = graph_fingerprint(candidates.list_all_for_project(project_id))
+    if live_fingerprint != plan.graph_fingerprint:
+        raise HTTPException(
+            status_code=409,
+            detail={"code": "graph_changed", "message": "candidate graph changed during planning"},
+        )
+    project = projects.save_plan(project_id, plan)
+    if project is None:  # pragma: no cover - existence checked above
+        raise HTTPException(status_code=404, detail=f"project not found: {project_id}")
+    return _project_plan_state(project)
+
+
+def _project_plan_state(project: Project) -> ProjectPlanState:
+    if project.plan is None:
+        return ProjectPlanState(project_id=project.id, status=PlanStatus.MISSING)
+    try:
+        plan = LocalSetPlan.model_validate(project.plan)
+    except ValidationError as exc:
+        status = PlanStatus.INVALID if "plan_version" in project.plan else PlanStatus.LEGACY
+        error = exc.errors()[0]
+        location = ".".join(str(part) for part in error["loc"])
+        return ProjectPlanState(
+            project_id=project.id,
+            status=status,
+            issues=[f"stored project plan is {status.value}: {location}: {error['msg']}"],
+        )
+
+    if plan.project_id != project.id:
+        return ProjectPlanState(
+            project_id=project.id,
+            status=PlanStatus.INVALID,
+            issues=["stored project plan is invalid: project_id does not match its owner"],
+        )
+
+    stale_issues = [
+        f"{track_hash}: {issue}"
+        for track_hash in plan.requested_track_hashes
+        if (issue := profile_planning_issue(track_hash)) is not None
+    ]
+    live_fingerprint = graph_fingerprint(candidates.list_all_for_project(project.id))
+    if live_fingerprint != plan.graph_fingerprint:
+        stale_issues.append("candidate graph changed after this plan was built")
+    if stale_issues:
+        return ProjectPlanState(
+            project_id=project.id,
+            status=PlanStatus.STALE,
+            plan=plan,
+            issues=stale_issues,
+        )
+    return ProjectPlanState(project_id=project.id, status=PlanStatus.VALID, plan=plan)
 
 
 # ---------------------------------------------------------------------------

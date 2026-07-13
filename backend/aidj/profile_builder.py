@@ -25,10 +25,13 @@ from __future__ import annotations
 
 import logging
 import math
+from pathlib import Path
 from typing import Any
 
 from pydantic import ValidationError
 
+from aidj.energy_analysis import PROVENANCE_SOURCE as ENERGY_PROVENANCE_SOURCE
+from aidj.energy_analysis import EnergyAnalysisError, analyze_energy
 from aidj.store import analysis_runs, track_profiles, tracks
 from aidj.store._timestamps import utc_now_iso
 from aidj.store.models import (
@@ -38,6 +41,7 @@ from aidj.store.models import (
     Beat,
     BeatGridBlock,
     CompletenessFields,
+    EnergyBlock,
     FieldProvenance,
     KeyAnalysis,
     KeyBlock,
@@ -84,6 +88,10 @@ _COMPLETENESS_WEIGHTS: dict[str, float] = {
     "has_vocals": 0.1,
 }
 
+_ENERGY_AUDIO_FORMATS = frozenset(
+    {"aac", "aif", "aiff", "flac", "m4a", "mp3", "ogg", "opus", "wav", "wma"}
+)
+
 
 def build_profile(track_hash: str, *, force: bool = False) -> TrackProfile:
     """Build (or rebuild) and persist the canonical profile for ``track_hash``.
@@ -97,14 +105,14 @@ def build_profile(track_hash: str, *, force: bool = False) -> TrackProfile:
     Raises :class:`TrackNotFoundError` if the track row doesn't exist — guarded
     here rather than only at the API so CLI/test callers get the same error.
     """
-    if tracks.get(track_hash) is None:
+    track = tracks.get(track_hash)
+    if track is None:
         raise TrackNotFoundError(f"track {track_hash[:12]}… not found")
 
-    if not force:
-        existing = track_profiles.get(track_hash)
-        if existing is not None and not track_profiles.is_stale(track_hash):
-            log.debug("profile for %s is current; skipping rebuild", track_hash[:12])
-            return existing
+    existing = track_profiles.get(track_hash)
+    if not force and existing is not None and not track_profiles.is_stale(track_hash):
+        log.debug("profile for %s is current; skipping rebuild", track_hash[:12])
+        return existing
 
     by_analyzer = _newest_completed_by_analyzer(track_hash)
 
@@ -115,12 +123,13 @@ def build_profile(track_hash: str, *, force: bool = False) -> TrackProfile:
     if selection is not None:
         tempo_block, beat_grid_block, sections_block = selection
     key_block = _select_key(by_analyzer)
+    energy_block = _energy_block(track.source_path, track.format, sections_block, existing)
 
     fields = CompletenessFields(
         has_beat_grid=tempo_block is not None and beat_grid_block is not None,
         has_key=key_block is not None,
         has_sections=sections_block is not None,
-        has_energy=False,  # filled by the energy analyser (step 4)
+        has_energy=energy_block is not None,
         has_vocals=False,  # filled by stem/vocal intelligence (step 5)
     )
     profile = TrackProfile(
@@ -134,10 +143,77 @@ def build_profile(track_hash: str, *, force: bool = False) -> TrackProfile:
         beat_grid=beat_grid_block,
         key=key_block,
         sections=sections_block,
-        energy=None,
+        energy=energy_block,
         vocals=None,
     )
     return track_profiles.upsert(profile)
+
+
+def _energy_block(
+    source_path: str,
+    audio_format: str | None,
+    sections: SectionsBlock | None,
+    existing: TrackProfile | None,
+) -> EnergyBlock | None:
+    """Reuse content-hash-stable energy or derive it locally for real audio."""
+    if (
+        existing is not None
+        and existing.energy is not None
+        and existing.energy.provenance.source == ENERGY_PROVENANCE_SOURCE
+    ):
+        energy = existing.energy
+        return energy.model_copy(
+            update={
+                "section_energy": _section_energy_from_envelope(
+                    energy.values,
+                    energy.sample_rate_hz,
+                    sections.items if sections is not None else [],
+                )
+            }
+        )
+    if audio_format not in _ENERGY_AUDIO_FORMATS:
+        return None
+    try:
+        return analyze_energy(
+            Path(source_path),
+            sections.items if sections is not None else None,
+        )
+    except EnergyAnalysisError as exc:
+        log.warning("energy analysis unavailable for %s: %s", Path(source_path).name, exc)
+        return None
+
+
+def _section_energy_from_envelope(
+    values: list[float],
+    sample_rate_hz: float,
+    sections: list[Section],
+) -> dict[str, float]:
+    """Summarise a reusable envelope against the current section boundaries."""
+    if not values or not sections:
+        return {}
+
+    duration_sec = len(values) / sample_rate_hz
+    by_label: dict[str, list[float]] = {}
+    for section in sections:
+        start = max(0.0, section.start_sec)
+        end = min(duration_sec, section.end_sec)
+        if end <= start:
+            continue
+        selected = [
+            value
+            for index, value in enumerate(values)
+            if start <= (index + 0.5) / sample_rate_hz < end
+        ]
+        if not selected:
+            midpoint = (start + end) / 2.0
+            index = min(len(values) - 1, max(0, int(midpoint * sample_rate_hz)))
+            selected = [values[index]]
+        by_label.setdefault(section.label.value, []).extend(selected)
+
+    return {
+        label: round(sum(label_values) / len(label_values), 6)
+        for label, label_values in sorted(by_label.items())
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -134,28 +134,45 @@ def rollup_by_candidate_pair() -> dict[str, dict[RenderLabelKind, int]]:
 def rollup_by_technique_and_pair() -> dict[tuple[RenderTechnique, str], dict[RenderLabelKind, int]]:
     rows = db.fetch_all(
         "SELECT ra.technique AS technique, "
+        "       ra.id AS render_id, "
         "       json_extract(ra.request_config_json, '$.confidence_snapshot.from_beat_source') "
         "         AS from_source, "
         "       json_extract(ra.request_config_json, '$.confidence_snapshot.to_beat_source') "
         "         AS to_source, "
         "       ft.genre AS from_genre, "
         "       tt.genre AS to_genre, "
-        "       l.kind AS kind, "
-        "       COUNT(*) AS n "
+        "       l.kind AS kind "
         "FROM render_labels l "
         "JOIN render_artifacts ra ON ra.id = l.render_id "
         "JOIN tracks ft ON ft.content_hash = ra.from_track "
         "JOIN tracks tt ON tt.content_hash = ra.to_track "
-        "GROUP BY ra.technique, from_source, to_source, ft.genre, tt.genre, l.kind"
+        "ORDER BY ra.id, l.id"
     )
-    out: dict[tuple[RenderTechnique, str], dict[RenderLabelKind, int]] = {}
+    trials: dict[tuple[RenderTechnique, str, int], set[RenderLabelKind]] = {}
+    families: dict[tuple[RenderTechnique, str, int], tuple[RenderTechnique, str]] = {}
     for row in rows:
+        technique = RenderTechnique(row["technique"])
         family = pair_family_key(
             from_beat_source=row["from_source"] or "unknown",
             to_beat_source=row["to_source"] or "unknown",
             from_genre=row["from_genre"],
             to_genre=row["to_genre"],
         )
-        key = (RenderTechnique(row["technique"]), family)
-        out.setdefault(key, {})[RenderLabelKind(row["kind"])] = int(row["n"])
+        trial = (technique, family, int(row["render_id"]))
+        trials.setdefault(trial, set()).add(RenderLabelKind(row["kind"]))
+        families[trial] = (technique, family)
+
+    out: dict[tuple[RenderTechnique, str], dict[RenderLabelKind, int]] = {}
+    for trial, kinds in trials.items():
+        key = families[trial]
+        outcome = (
+            RenderLabelKind.UNUSABLE
+            if kinds & BAD_RENDER_LABELS
+            else RenderLabelKind.GOOD
+            if RenderLabelKind.GOOD in kinds
+            else None
+        )
+        if outcome is not None:
+            counts = out.setdefault(key, {})
+            counts[outcome] = counts.get(outcome, 0) + 1
     return out

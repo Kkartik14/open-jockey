@@ -1,4 +1,4 @@
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { act } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -10,6 +10,7 @@ import type {
   LabelRollup,
   Plugin,
   Project,
+  ProjectPlanState,
   RenderArtifact,
   RenderLabel,
   Track,
@@ -22,6 +23,7 @@ const apiMock = vi.hoisted(() => ({
   listJobs: vi.fn(),
   getLabelRollup: vi.fn(),
   listProjects: vi.fn(),
+  deleteProject: vi.fn(),
   listRenders: vi.fn(),
   listRenderLabels: vi.fn(),
   renderCandidate: vi.fn(),
@@ -34,6 +36,8 @@ const apiMock = vi.hoisted(() => ({
   ingestTrack: vi.fn(),
   createProject: vi.fn(),
   buildCandidateGraph: vi.fn(),
+  getProjectPlan: vi.fn(),
+  buildProjectPlan: vi.fn(),
 }));
 
 vi.mock("../api", () => ({
@@ -65,6 +69,25 @@ const project: Project = {
   render_artifact_key: null,
   created_at: null,
   updated_at: null,
+};
+
+const secondProject: Project = {
+  ...project,
+  id: 8,
+  name: "Secondary Graph",
+};
+
+const createdProject: Project = {
+  ...project,
+  id: 9,
+  name: "Created Graph",
+};
+
+const missingPlan: ProjectPlanState = {
+  project_id: project.id,
+  status: "missing",
+  plan: null,
+  issues: [],
 };
 
 const renderArtifact: RenderArtifact = {
@@ -140,6 +163,7 @@ const resetApiMocks = () => {
     apiMock.listJobs,
     apiMock.getLabelRollup,
     apiMock.listProjects,
+    apiMock.deleteProject,
     apiMock.listRenders,
     apiMock.listRenderLabels,
     apiMock.renderCandidate,
@@ -152,6 +176,8 @@ const resetApiMocks = () => {
     apiMock.ingestTrack,
     apiMock.createProject,
     apiMock.buildCandidateGraph,
+    apiMock.getProjectPlan,
+    apiMock.buildProjectPlan,
   ];
   methods.forEach((method) => method.mockReset());
   apiMock.renderAudioUrl.mockImplementation((renderId: number) => `/api/renders/${renderId}/audio`);
@@ -162,15 +188,18 @@ function arrangeInitialLoad(
     projects?: Project[];
     renders?: RenderArtifact[];
     labels?: Record<number, RenderLabel[]>;
+    tracks?: Track[];
+    plan?: ProjectPlanState;
   } = {},
 ) {
   apiMock.health.mockResolvedValue(health);
   apiMock.listPlugins.mockResolvedValue([] satisfies Plugin[]);
-  apiMock.listTracks.mockResolvedValue([] satisfies Track[]);
+  apiMock.listTracks.mockResolvedValue(overrides.tracks ?? ([] satisfies Track[]));
   apiMock.listJobs.mockResolvedValue([] satisfies Job[]);
   apiMock.getLabelRollup.mockResolvedValue(emptyRollup);
   apiMock.listProjects.mockResolvedValue(overrides.projects ?? [project]);
   apiMock.listRenders.mockResolvedValue(overrides.renders ?? []);
+  apiMock.getProjectPlan.mockResolvedValue(overrides.plan ?? missingPlan);
   apiMock.listRenderLabels.mockImplementation((renderId: number) =>
     Promise.resolve(overrides.labels?.[renderId] ?? []),
   );
@@ -212,6 +241,7 @@ describe("LibraryPage contract wiring", () => {
     expect(apiMock.getLabelRollup).toHaveBeenCalledTimes(1);
     expect(apiMock.listProjects).toHaveBeenCalledTimes(1);
     expect(apiMock.listRenders).toHaveBeenCalledWith(project.id, expect.any(Object));
+    expect(apiMock.getProjectPlan).toHaveBeenCalledWith(project.id, expect.any(Object));
   });
 
   it("builds the transition graph with the intended public API defaults", async () => {
@@ -392,6 +422,295 @@ describe("LibraryPage contract wiring", () => {
     expect(apiMock.health).toHaveBeenCalledTimes(2);
     expect(apiMock.listProjects).toHaveBeenCalledTimes(2);
     expect(apiMock.listRenders).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps polling the selected project when recency ordering changes", async () => {
+    vi.useFakeTimers();
+    arrangeInitialLoad({ projects: [project, secondProject] });
+
+    render(
+      <MemoryRouter>
+        <LibraryPage />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#7 Existing Graph"),
+    ).toBeInTheDocument();
+
+    apiMock.listProjects.mockResolvedValue([secondProject, project]);
+    apiMock.listRenders.mockClear();
+    apiMock.getProjectPlan.mockClear();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(apiMock.listRenders).toHaveBeenLastCalledWith(project.id, expect.any(Object));
+    expect(apiMock.getProjectPlan).toHaveBeenLastCalledWith(project.id, expect.any(Object));
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#7 Existing Graph"),
+    ).toBeInTheDocument();
+  });
+
+  it("switches graph, plan, render, and build scope to the explicitly selected project", async () => {
+    arrangeInitialLoad({ projects: [project, secondProject], renders: [renderArtifact] });
+    apiMock.buildCandidateGraph.mockResolvedValue({
+      project: secondProject,
+      requested_tracks: 0,
+      usable_tracks: 0,
+      skipped_tracks: {},
+      candidates: [],
+      warnings: [],
+    } satisfies CandidateGraphBuildResult);
+
+    render(
+      <MemoryRouter>
+        <LibraryPage />
+      </MemoryRouter>,
+    );
+
+    const user = userEvent.setup();
+    const projectSelect = await screen.findByRole("combobox", {
+      name: "Active project",
+    });
+    await waitFor(() => {
+      expect(projectSelect).toHaveValue(String(project.id));
+    });
+    expect(await screen.findByText("render #501")).toBeInTheDocument();
+
+    apiMock.listRenders.mockClear();
+    apiMock.getProjectPlan.mockClear();
+    await user.selectOptions(projectSelect, String(secondProject.id));
+
+    await waitFor(() => {
+      expect(apiMock.listRenders).toHaveBeenLastCalledWith(
+        secondProject.id,
+        undefined,
+      );
+      expect(apiMock.getProjectPlan).toHaveBeenLastCalledWith(
+        secondProject.id,
+        undefined,
+      );
+    });
+    expect(projectSelect).toHaveValue(String(secondProject.id));
+    expect(screen.queryByText("render #501")).not.toBeInTheDocument();
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#8 Secondary Graph"),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "build graph" }));
+    await waitFor(() => {
+      expect(apiMock.buildCandidateGraph).toHaveBeenCalledWith(secondProject.id, {
+        force: true,
+        max_candidates_per_pair: 3,
+      });
+    });
+    expect(apiMock.createProject).not.toHaveBeenCalled();
+  });
+
+  it("drops a graph build response when the active project changes in flight", async () => {
+    arrangeInitialLoad({ projects: [project, secondProject] });
+    let resolveGraph: ((result: CandidateGraphBuildResult) => void) | undefined;
+    apiMock.buildCandidateGraph.mockImplementation(
+      () =>
+        new Promise<CandidateGraphBuildResult>((resolve) => {
+          resolveGraph = resolve;
+        }),
+    );
+
+    render(
+      <MemoryRouter>
+        <LibraryPage />
+      </MemoryRouter>,
+    );
+
+    const user = userEvent.setup();
+    const projectSelect = await screen.findByRole("combobox", {
+      name: "Active project",
+    });
+    await user.click(screen.getByRole("button", { name: "build graph" }));
+    await waitFor(() => {
+      expect(apiMock.buildCandidateGraph).toHaveBeenCalledWith(project.id, {
+        force: true,
+        max_candidates_per_pair: 3,
+      });
+    });
+
+    await user.selectOptions(projectSelect, String(secondProject.id));
+    await waitFor(() => {
+      expect(projectSelect).toHaveValue(String(secondProject.id));
+    });
+
+    await act(async () => {
+      resolveGraph?.({
+        project,
+        requested_tracks: 1,
+        usable_tracks: 1,
+        skipped_tracks: {},
+        candidates: [],
+        warnings: [],
+      });
+      await Promise.resolve();
+    });
+
+    expect(projectSelect).toHaveValue(String(secondProject.id));
+    expect(screen.queryByText("requested 1")).not.toBeInTheDocument();
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#8 Secondary Graph"),
+    ).toBeInTheDocument();
+  });
+
+  it("deletes the selected project and reloads the deterministic fallback", async () => {
+    arrangeInitialLoad({ projects: [project, secondProject] });
+    apiMock.deleteProject.mockResolvedValue(undefined);
+    const confirmMock = vi.spyOn(window, "confirm").mockReturnValue(true);
+
+    render(
+      <MemoryRouter>
+        <LibraryPage />
+      </MemoryRouter>,
+    );
+
+    const user = userEvent.setup();
+    const projectSelect = await screen.findByRole("combobox", {
+      name: "Active project",
+    });
+    await waitFor(() => {
+      expect(projectSelect).toHaveValue(String(project.id));
+    });
+    apiMock.listProjects.mockResolvedValue([secondProject]);
+    apiMock.listRenders.mockClear();
+    apiMock.getProjectPlan.mockClear();
+
+    await user.click(
+      screen.getByRole("button", { name: "Delete selected project" }),
+    );
+
+    await waitFor(() => {
+      expect(apiMock.deleteProject).toHaveBeenCalledWith(project.id);
+      expect(apiMock.listRenders).toHaveBeenLastCalledWith(
+        secondProject.id,
+        undefined,
+      );
+      expect(apiMock.getProjectPlan).toHaveBeenLastCalledWith(
+        secondProject.id,
+        undefined,
+      );
+    });
+    expect(projectSelect).toHaveValue(String(secondProject.id));
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#8 Secondary Graph"),
+    ).toBeInTheDocument();
+    confirmMock.mockRestore();
+  });
+
+  it("selects a newly created graph project before later polling", async () => {
+    vi.useFakeTimers();
+    arrangeInitialLoad({ projects: [] });
+    apiMock.createProject.mockResolvedValue(createdProject);
+    apiMock.buildCandidateGraph.mockResolvedValue({
+      project: createdProject,
+      requested_tracks: 0,
+      usable_tracks: 0,
+      skipped_tracks: {},
+      candidates: [],
+      warnings: [],
+    } satisfies CandidateGraphBuildResult);
+
+    render(
+      <MemoryRouter>
+        <LibraryPage />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "build graph" }));
+      await Promise.resolve();
+    });
+
+    expect(apiMock.createProject).toHaveBeenCalledTimes(1);
+    expect(apiMock.buildCandidateGraph).toHaveBeenLastCalledWith(
+      createdProject.id,
+      expect.any(Object),
+    );
+
+    apiMock.listProjects.mockResolvedValue([secondProject, createdProject]);
+    apiMock.listRenders.mockClear();
+    apiMock.getProjectPlan.mockClear();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(apiMock.listRenders).toHaveBeenLastCalledWith(
+      createdProject.id,
+      expect.any(Object),
+    );
+    expect(apiMock.getProjectPlan).toHaveBeenLastCalledWith(
+      createdProject.id,
+      expect.any(Object),
+    );
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#9 Created Graph"),
+    ).toBeInTheDocument();
+  });
+
+  it("falls back coherently when the selected project is deleted", async () => {
+    vi.useFakeTimers();
+    arrangeInitialLoad({ projects: [project, secondProject] });
+    const graph: CandidateGraphBuildResult = {
+      project,
+      requested_tracks: 0,
+      usable_tracks: 0,
+      skipped_tracks: {},
+      candidates: [],
+      warnings: [],
+    };
+    apiMock.buildCandidateGraph.mockResolvedValueOnce(graph).mockResolvedValueOnce({
+      ...graph,
+      project: secondProject,
+    });
+
+    render(
+      <MemoryRouter>
+        <LibraryPage />
+      </MemoryRouter>,
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "build graph" }));
+      await Promise.resolve();
+    });
+    expect(apiMock.buildCandidateGraph).toHaveBeenLastCalledWith(project.id, expect.any(Object));
+
+    apiMock.listProjects.mockResolvedValue([secondProject]);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    expect(apiMock.listRenders).toHaveBeenLastCalledWith(secondProject.id, expect.any(Object));
+    expect(apiMock.getProjectPlan).toHaveBeenLastCalledWith(secondProject.id, expect.any(Object));
+    expect(
+      screen.getByText((_, node) => node?.textContent === "#8 Secondary Graph"),
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "build graph" }));
+      await Promise.resolve();
+    });
+    expect(apiMock.buildCandidateGraph).toHaveBeenLastCalledWith(
+      secondProject.id,
+      expect.any(Object),
+    );
   });
 
   it("aborts in-flight dashboard requests on unmount", async () => {
