@@ -493,7 +493,7 @@ class TrackProfile(_ModelBase):
 # Transition Candidate Graph (Phase 3)
 # ---------------------------------------------------------------------------
 
-CURRENT_GRAPH_VERSION = 2
+CURRENT_GRAPH_VERSION = 3
 
 
 class CandidateVerification(StrEnum):
@@ -817,6 +817,7 @@ class RenderActuals(_ModelBase):
     source_loudness: RenderLoudnessSummary | None = None
     target_loudness: RenderLoudnessSummary | None = None
     output_loudness: RenderLoudnessSummary | None = None
+    transition_dip_db: float | None = Field(default=None, ge=0.0)
     source_loudness_origin: Literal["fresh", "cache", "unavailable"] = "unavailable"
     target_loudness_origin: Literal["fresh", "cache", "unavailable"] = "unavailable"
 

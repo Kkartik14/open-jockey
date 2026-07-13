@@ -35,6 +35,7 @@ from aidj.store.models import (
     BeatGridBlock,
     CandidateVerification,
     CompletenessFields,
+    EnergyBlock,
     FieldProvenance,
     KeyBlock,
     Readiness,
@@ -84,6 +85,7 @@ def _profile(
     vocal_evidence: bool = True,
     beat_count: int = 128,
     key_confidence: float = 0.9,
+    energy_values: list[float] | None = None,
 ) -> TrackProfile:
     prov = FieldProvenance(source="librosa@0.1.0", analysis_run_id=run_id)
     beats = [
@@ -109,6 +111,7 @@ def _profile(
         completeness_score=0.7 if key else 0.4,
         fields=CompletenessFields(
             has_beat_grid=readiness is not Readiness.BLOCKED,
+            has_energy=energy_values is not None and readiness is not Readiness.BLOCKED,
             has_key=key is not None,
             has_vocals=vocal_evidence and readiness is not Readiness.BLOCKED,
         ),
@@ -124,6 +127,16 @@ def _profile(
         if readiness is not Readiness.BLOCKED
         else None,
         key=key,
+        energy=(
+            EnergyBlock(
+                sample_rate_hz=2.0,
+                values=energy_values,
+                track_energy=0.7,
+                provenance=prov,
+            )
+            if energy_values is not None and readiness is not Readiness.BLOCKED
+            else None
+        ),
         vocals=(
             VocalsBlock(
                 windows=[
@@ -140,6 +153,112 @@ def _profile(
             else None
         ),
     )
+
+
+def test_candidate_graph_refuses_outgoing_cues_inside_an_unresolved_peak(
+    tmp_aidj, tmp_path: Path
+) -> None:
+    source = _track(tmp_path, "source-peak")
+    target = _track(tmp_path, "target-entry")
+    values = [0.35] * 260
+    values[184:208] = [1.0] * 24  # 92-104s, covering the 96s phrase boundary.
+    track_profiles.upsert(_profile(source, bpm=120.0, beat_count=256, energy_values=values))
+    track_profiles.upsert(_profile(target, bpm=120.0, beat_count=256))
+    project = projects.create("protect musical payoff")
+
+    result = build_candidate_graph(
+        project.id,
+        track_hashes=[source, target],
+        max_candidates_per_pair=8,
+    )
+
+    forward = [candidate for candidate in result.candidates if candidate.from_track == source]
+    assert forward
+    assert all(not 92.0 <= candidate.scores.from_cue_sec < 104.0 for candidate in forward)
+
+
+def test_candidate_graph_uses_the_release_edge_instead_of_trailing_silence(
+    tmp_aidj, tmp_path: Path
+) -> None:
+    source = _track(tmp_path, "source-release")
+    target = _track(tmp_path, "target-after-release")
+    values = [0.65] * 324
+    values[256:] = [0.0] * (len(values) - 256)  # The music ends at 128s.
+    track_profiles.upsert(_profile(source, bpm=120.0, beat_count=320, energy_values=values))
+    track_profiles.upsert(_profile(target, bpm=120.0, beat_count=320))
+    project = projects.create("mix at release edge")
+
+    result = build_candidate_graph(
+        project.id,
+        track_hashes=[source, target],
+        max_candidates_per_pair=8,
+    )
+
+    forward = [candidate for candidate in result.candidates if candidate.from_track == source]
+    assert forward
+    assert all(candidate.scores.from_cue_sec <= 128.0 for candidate in forward)
+
+
+def test_candidate_graph_requires_an_audible_non_peak_incoming_runway(
+    tmp_aidj, tmp_path: Path
+) -> None:
+    source = _track(tmp_path, "source-for-entry")
+    target = _track(tmp_path, "target-runway")
+    values = [0.45] * 260
+    values[:24] = [0.0] * 24  # Twelve seconds of silence.
+    values[24:56] = [0.35] * 32
+    values[56:76] = [1.0] * 20  # Peak spanning the 32s phrase boundary.
+    track_profiles.upsert(_profile(source, bpm=120.0, beat_count=256))
+    track_profiles.upsert(_profile(target, bpm=120.0, beat_count=256, energy_values=values))
+    project = projects.create("audible incoming runway")
+
+    result = build_candidate_graph(project.id, track_hashes=[source, target])
+
+    forward = [candidate for candidate in result.candidates if candidate.from_track == source]
+    assert forward
+    assert all(candidate.scores.to_cue_sec > 0.0 for candidate in forward)
+    assert all(not 28.0 <= candidate.scores.to_cue_sec <= 38.0 for candidate in forward)
+
+
+def test_candidate_graph_adds_a_beat_aligned_release_after_the_final_payoff(
+    tmp_aidj, tmp_path: Path
+) -> None:
+    source = _track(tmp_path, "source-final-payoff")
+    target = _track(tmp_path, "target-after-payoff")
+    values = [0.4] * 324
+    values[240:264] = [1.0] * 24  # Final peak from 120s through 132s.
+    values[264:] = [0.0] * (len(values) - 264)
+    track_profiles.upsert(_profile(source, bpm=120.0, beat_count=320, energy_values=values))
+    track_profiles.upsert(_profile(target, bpm=120.0, beat_count=320))
+    project = projects.create("wait for final payoff")
+
+    result = build_candidate_graph(project.id, track_hashes=[source, target])
+
+    forward = [candidate for candidate in result.candidates if candidate.from_track == source]
+    assert forward
+    assert any(130.0 <= candidate.scores.from_cue_sec <= 134.0 for candidate in forward)
+
+
+def test_candidate_graph_does_not_exit_during_the_build_to_a_nearby_peak(
+    tmp_aidj, tmp_path: Path
+) -> None:
+    source = _track(tmp_path, "source-build")
+    target = _track(tmp_path, "target-after-build")
+    values = [0.4] * 324
+    values[240:264] = [1.0] * 24  # Peak begins one phrase after the 112s cue.
+    track_profiles.upsert(_profile(source, bpm=120.0, beat_count=320, energy_values=values))
+    track_profiles.upsert(_profile(target, bpm=120.0, beat_count=320))
+    project = projects.create("protect build to payoff")
+
+    result = build_candidate_graph(
+        project.id,
+        track_hashes=[source, target],
+        max_candidates_per_pair=8,
+    )
+
+    forward = [candidate for candidate in result.candidates if candidate.from_track == source]
+    assert forward
+    assert all(not 108.0 <= candidate.scores.from_cue_sec < 120.0 for candidate in forward)
 
 
 def _render_request_config() -> RenderRequestConfig:

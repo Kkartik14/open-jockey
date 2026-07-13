@@ -443,6 +443,7 @@ export type RenderActuals = {
   source_loudness: RenderLoudnessSummary | null;
   target_loudness: RenderLoudnessSummary | null;
   output_loudness: RenderLoudnessSummary | null;
+  transition_dip_db: number | null;
   source_loudness_origin: "fresh" | "cache" | "unavailable";
   target_loudness_origin: "fresh" | "cache" | "unavailable";
 };

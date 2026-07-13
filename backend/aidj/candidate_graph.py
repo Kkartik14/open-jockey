@@ -41,6 +41,13 @@ from aidj.store.models import (
 PHRASE_BARS = 8
 DEFAULT_MAX_CANDIDATES_PER_PAIR = 3
 FULL_PAIRWISE_TRACK_LIMIT = 50
+_PEAK_PERCENTILE = 0.80
+_MIN_PEAK_RELATIVE_ENERGY = 0.72
+_MAX_PEAK_RELATIVE_ENERGY = 0.85
+_MIN_AUDIBLE_RELATIVE_ENERGY = 0.08
+_MIN_RELEASE_LEAD_ENERGY = 0.40
+_MIN_RELEASE_DELTA = 0.25
+_MAX_RELEASE_FOLLOWING_ENERGY = 0.55
 
 _TECHNIQUE_STRETCH_LIMITS: dict[TransitionTechnique, float | None] = {
     TransitionTechnique.PHRASE_SWAP: 3.0,
@@ -135,6 +142,7 @@ class CuePoint:
     section_label: SectionLabel | None = None
     section_boundary: bool = False
     section_alignment: float = 0.0
+    energy_release: bool = False
 
 
 def resolve_tempo_match(from_bpm: float, to_bpm: float) -> TempoMatchResolution:
@@ -406,6 +414,12 @@ def _build_pair_candidates(
             preferred = feasible[0]
             allowed = [assessment.technique for assessment in feasible]
             reasons = _base_reasons(tempo, key_compatible, verification)
+            if source.energy is not None:
+                reasons.append("peak_protected_exit")
+            if from_cue.energy_release:
+                reasons.append("energy_release_exit")
+            if target.energy is not None:
+                reasons.append("audible_non_peak_entry")
             reasons.extend(reason for reason in preferred.reasons if reason not in reasons)
             components = {
                 name: value
@@ -796,9 +810,15 @@ def _phrase_boundary_cues(profile: TrackProfile) -> list[CuePoint]:
 def _incoming_cues(profile: TrackProfile) -> list[CuePoint]:
     cues = _phrase_boundary_cues(profile)
     assert profile.beat_grid is not None
-    pool = [cue for cue in cues if cue.time_sec <= profile.beat_grid.duration_sec * 0.5]
+    pool = [
+        cue
+        for cue in cues
+        if cue.time_sec <= profile.beat_grid.duration_sec * 0.5
+        and not _cue_is_unresolved_peak(profile, cue.time_sec)
+        and _cue_has_audible_runway(profile, cue.time_sec)
+    ]
     if not pool:
-        pool = cues[:1]
+        pool = cues[:1] if profile.energy is None else []
     limit = _adaptive_cue_limit(len(cues))
     ranked = sorted(
         pool,
@@ -814,18 +834,24 @@ def _incoming_cues(profile: TrackProfile) -> list[CuePoint]:
 
 def _outgoing_cues(profile: TrackProfile) -> list[CuePoint]:
     assert profile.beat_grid is not None
+    cue_by_bar = {cue.bar: cue for cue in _phrase_boundary_cues(profile)}
+    cue_by_bar.update({cue.bar: cue for cue in _energy_release_cues(profile)})
     cues = [
         cue
-        for cue in _phrase_boundary_cues(profile)
+        for cue in cue_by_bar.values()
         if profile.beat_grid.duration_sec - cue.time_sec >= 2.0
+        and not _cue_is_unresolved_peak(profile, cue.time_sec)
+        and not _cue_precedes_peak_payoff(profile, cue.time_sec)
+        and _cue_has_audible_lead(profile, cue.time_sec)
     ]
     pool = [cue for cue in cues if cue.time_sec >= profile.beat_grid.duration_sec * 0.5]
     if not pool:
-        pool = cues[-1:]
+        pool = cues[-1:] if profile.energy is None else []
     limit = _adaptive_cue_limit(len(cues))
     ranked = sorted(
         pool,
         key=lambda cue: (
+            not cue.energy_release,
             not cue.section_boundary,
             -_EXIT_SECTION_SCORES.get(cue.section_label, 0.5),
             -cue.phrase_strength,
@@ -833,6 +859,119 @@ def _outgoing_cues(profile: TrackProfile) -> list[CuePoint]:
         ),
     )[:limit]
     return sorted(ranked, key=lambda cue: (-cue.time_sec, cue.bar))
+
+
+def _energy_release_cues(profile: TrackProfile) -> list[CuePoint]:
+    if profile.energy is None or not profile.energy.values or profile.tempo is None:
+        return []
+    one_bar_sec = 240.0 / profile.tempo.bpm
+    releases: list[CuePoint] = []
+    for cue in _bar_cues(profile):
+        before = _relative_energy_mean(profile, cue.time_sec - one_bar_sec, cue.time_sec)
+        after = _relative_energy_mean(profile, cue.time_sec, cue.time_sec + one_bar_sec)
+        if (
+            before >= _MIN_RELEASE_LEAD_ENERGY
+            and before - after >= _MIN_RELEASE_DELTA
+            and after <= _MAX_RELEASE_FOLLOWING_ENERGY
+        ):
+            releases.append(
+                replace(
+                    cue,
+                    phrase_strength=max(cue.phrase_strength, 0.95),
+                    energy_release=True,
+                )
+            )
+    return releases
+
+
+def _cue_is_unresolved_peak(profile: TrackProfile, time_sec: float) -> bool:
+    """Reject an exit that starts while the track is still at its payoff.
+
+    The curve is relative within a track, so the absolute floor prevents a
+    quiet, flat song from classifying every phrase as a peak while the 80th
+    percentile adapts to consistently energetic material.
+    """
+    peak_floor = _peak_floor(profile)
+    if peak_floor is None:
+        return False
+    return _relative_energy_at(profile, time_sec) >= peak_floor
+
+
+def _cue_precedes_peak_payoff(profile: TrackProfile, time_sec: float) -> bool:
+    peak_floor = _peak_floor(profile)
+    if (
+        peak_floor is None
+        or profile.energy is None
+        or profile.tempo is None
+        or profile.beat_grid is None
+        or not profile.beat_grid.beats
+    ):
+        return False
+    phrase_sec = PHRASE_BARS * 4.0 * 60.0 / profile.tempo.bpm
+    last_beat_sec = max(beat.time_sec for beat in profile.beat_grid.beats)
+    end_sec = min(time_sec + phrase_sec, last_beat_sec)
+    if end_sec <= time_sec:
+        return False
+    rate = profile.energy.sample_rate_hz
+    start = max(0, int(math.floor(time_sec * rate)) + 1)
+    end = min(len(profile.energy.values), int(math.ceil(end_sec * rate)))
+    return any(value >= peak_floor for value in profile.energy.values[start:end])
+
+
+def _peak_floor(profile: TrackProfile) -> float | None:
+    if profile.energy is None or not profile.energy.values:
+        return None
+    return max(
+        _MIN_PEAK_RELATIVE_ENERGY,
+        min(
+            _MAX_PEAK_RELATIVE_ENERGY,
+            _percentile(profile.energy.values, _PEAK_PERCENTILE),
+        ),
+    )
+
+
+def _cue_has_audible_lead(profile: TrackProfile, time_sec: float) -> bool:
+    if profile.energy is None or not profile.energy.values or profile.tempo is None:
+        return True
+    one_bar_sec = 240.0 / profile.tempo.bpm
+    return (
+        _relative_energy_mean(profile, time_sec - one_bar_sec, time_sec)
+        >= _MIN_AUDIBLE_RELATIVE_ENERGY
+    )
+
+
+def _cue_has_audible_runway(profile: TrackProfile, time_sec: float) -> bool:
+    if profile.energy is None or not profile.energy.values or profile.tempo is None:
+        return True
+    one_bar_sec = 240.0 / profile.tempo.bpm
+    return (
+        _relative_energy_mean(profile, time_sec, time_sec + one_bar_sec)
+        >= _MIN_AUDIBLE_RELATIVE_ENERGY
+    )
+
+
+def _percentile(values: list[float], fraction: float) -> float:
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, int(math.ceil(fraction * len(ordered))) - 1))
+    return ordered[index]
+
+
+def _relative_energy_at(profile: TrackProfile, time_sec: float) -> float:
+    assert profile.energy is not None and profile.energy.values
+    index = min(
+        len(profile.energy.values) - 1,
+        max(0, int(round(time_sec * profile.energy.sample_rate_hz))),
+    )
+    return profile.energy.values[index]
+
+
+def _relative_energy_mean(profile: TrackProfile, start_sec: float, end_sec: float) -> float:
+    assert profile.energy is not None and profile.energy.values
+    rate = profile.energy.sample_rate_hz
+    start = max(0, min(len(profile.energy.values) - 1, int(math.floor(start_sec * rate))))
+    end = max(start + 1, min(len(profile.energy.values), int(math.ceil(end_sec * rate))))
+    window = profile.energy.values[start:end]
+    return sum(window) / len(window)
 
 
 def _adaptive_cue_limit(total_phrase_cues: int) -> int:

@@ -54,8 +54,9 @@ LOUDNESS_TARGET_LUFS = -14.0
 OUTPUT_SAMPLE_RATE = 44_100
 OUTPUT_CHANNELS = 2
 SILENCE_THRESHOLD_DBFS = -60.0
+MAX_TRANSITION_DIP_DB = 8.0
 HIGH_STRETCH_WARNING_PCT = 6.0
-RENDERER_VERSION = "5"
+RENDERER_VERSION = "6"
 OUTPUT_TRUE_PEAK_TARGET_DBFS = -2.0
 OUTPUT_LIMIT_LINEAR = 0.75
 
@@ -415,6 +416,12 @@ def _execute_render(
         rms_dbfs = decoded_middle_rms_dbfs(output_path, duration_sec=probe.duration_sec)
         if rms_dbfs <= SILENCE_THRESHOLD_DBFS:
             raise RenderValidationError(f"render output is silent: middle RMS {rms_dbfs:.1f} dBFS")
+        transition_dip_db = decoded_transition_dip_dbfs(output_path, timing=prepared.timing)
+        if transition_dip_db > MAX_TRANSITION_DIP_DB:
+            raise RenderValidationError(
+                "render has a transition loudness hole: "
+                f"{transition_dip_db:.1f} dB exceeds {MAX_TRANSITION_DIP_DB:.1f} dB"
+            )
         output_loudness = _measure_loudness(output_path).summary
     except (RenderValidationError, subprocess.CalledProcessError, OSError, ValueError) as exc:
         return render_artifacts.fail(
@@ -435,6 +442,7 @@ def _execute_render(
         source_loudness=source_loudness.summary,
         target_loudness=target_loudness.summary,
         output_loudness=output_loudness,
+        transition_dip_db=round(transition_dip_db, 3),
         source_loudness_origin=source_loudness.origin,
         target_loudness_origin=target_loudness.origin,
     )
@@ -514,6 +522,52 @@ def decoded_middle_rms_dbfs(path: Path, *, duration_sec: float) -> float:
     if rms <= 0:
         return -math.inf
     return 20.0 * math.log10(rms)
+
+
+def decoded_transition_dip_dbfs(path: Path, *, timing: RenderTiming) -> float:
+    """Measure the handoff valley against the quieter adjacent song window."""
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-v",
+                "error",
+                "-i",
+                str(path),
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "-f",
+                "f32le",
+                "-",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=60.0,
+        )
+    except subprocess.CalledProcessError as exc:
+        raise RenderValidationError(
+            f"ffmpeg transition decode failed: {exc.stderr.decode(errors='replace')[:300]}"
+        ) from exc
+    pcm = np.frombuffer(result.stdout, dtype=np.float32)
+    frame_size = 800  # 100 ms at 8 kHz.
+    usable = pcm.size - (pcm.size % frame_size)
+    if usable < frame_size:
+        raise RenderValidationError("render is too short for transition continuity analysis")
+    frames = pcm[:usable].reshape(-1, frame_size)
+    rms = np.sqrt(np.mean(np.square(frames), axis=1))
+    levels = 20.0 * np.log10(np.maximum(rms, 1e-9))
+    transition_start = int(timing.source_lead_in_sec * 10.0)
+    transition_end = int((timing.source_lead_in_sec + timing.transition_length_sec) * 10.0)
+    before = levels[max(0, transition_start - 10) : transition_start]
+    during = levels[transition_start:transition_end]
+    after = levels[transition_end : transition_end + 10]
+    if not before.size or not during.size or not after.size:
+        raise RenderValidationError("render lacks audio around the transition continuity window")
+    reference = min(float(np.median(before)), float(np.median(after)))
+    transition_floor = float(np.percentile(during, 10.0))
+    return max(0.0, reference - transition_floor)
 
 
 def _select_technique(
@@ -734,9 +788,10 @@ def _filter_complex(prepared: PreparedRender) -> str:
     if prepared.technique is RenderTechnique.ECHO_OUT:
         return (
             f"{source},aecho=0.8:0.9:500|1000:0.35|0.2,"
-            f"afade=t=out:st={lead}:d={transition}[s];"
-            f"{target},afade=t=in:st=0:d={transition}[t];"
-            f"[s][t]acrossfade=d={transition}:c1=tri:c2=tri,"
+            f"atrim=duration={_sec(timing.source_duration_sec)},"
+            "asetpts=PTS-STARTPTS[s];"
+            f"{target}[t];"
+            f"[s][t]acrossfade=d={transition}:c1=qsin:c2=qsin,"
             f"{master}[out]"
         )
     curve = "qsin" if prepared.technique is RenderTechnique.PHRASE_SWAP else "tri"

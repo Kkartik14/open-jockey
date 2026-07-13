@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import math
+import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from aidj.candidate_graph import build_candidate_graph
@@ -185,6 +188,56 @@ def test_master_limiter_disables_makeup_gain(tmp_aidj, tmp_path: Path) -> None:
 
     assert "loudnorm=I=-14:TP=-2:LRA=11" in filter_graph
     assert "alimiter=limit=0.75:level=false:latency=true" in filter_graph
+
+
+def test_echo_out_render_has_no_audible_hole_during_the_handoff(tmp_aidj, tmp_path: Path) -> None:
+    project, candidate = _render_project(tmp_path, right_bpm=111.0)
+
+    render = render_candidate(
+        project.id,
+        candidate.id,
+        technique=RenderTechnique.ECHO_OUT,
+        force=True,
+    )
+
+    assert render.status is RenderStatus.COMPLETED
+    assert render.actuals is not None
+    assert render.actuals.transition_dip_db is not None
+    assert render.actuals.transition_dip_db < 6.0
+    raw = subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-i",
+            str(artifact_path(render)),
+            "-ac",
+            "1",
+            "-ar",
+            "8000",
+            "-f",
+            "f32le",
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=60.0,
+    ).stdout
+    samples = np.frombuffer(raw, dtype=np.float32)
+    frame_size = 800
+    frames = samples[: samples.size - (samples.size % frame_size)].reshape(-1, frame_size)
+    rms_dbfs = 20.0 * np.log10(np.maximum(np.sqrt(np.mean(np.square(frames), axis=1)), 1e-9))
+    config = render.request_config
+    transition_start = int(config.source_lead_in_sec * 10)
+    transition_end = int((config.source_lead_in_sec + config.transition_length_sec) * 10)
+    before = rms_dbfs[max(0, transition_start - 10) : transition_start]
+    during = rms_dbfs[transition_start:transition_end]
+    after = rms_dbfs[transition_end : transition_end + 10]
+    reference_dbfs = min(float(np.median(before)), float(np.median(after)))
+    transition_floor_dbfs = float(np.percentile(during, 10))
+
+    assert math.isfinite(transition_floor_dbfs)
+    assert reference_dbfs - transition_floor_dbfs < 6.0
 
 
 @pytest.mark.parametrize(
